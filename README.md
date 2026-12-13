@@ -1,0 +1,36 @@
+# Samsung 550P5C (2012) → Headless Debian 13 Home Server
+
+Transforming a 2012 **Samsung Series 5 (NP550P5C)** laptop with a **completely broken internal LCD**, **no external VGA/HDMI output during BIOS/POST**, and a **dead battery** into a quiet, reliable 24/7 **Debian 13 (`trixie`)** headless home server for:
+
+- **qBittorrent (`qbittorrent-nox`)** — headless torrent server
+- **Jellyfin** — local streaming (LG webOS OLED TV) & remote streaming over Tailscale with Intel Ivy Bridge **VA-API (`i965`)**
+- **Tailscale** — zero-port-forwarding remote access & SSH
+- **OpenSSH 10** — post-quantum hybrid key exchange (`mlkem768x25519-sha256`)
+
+## Hardware Profile
+
+| Component | Spec |
+|---|---|
+| Model | Samsung NP550P5C (2012), AMI UEFI Firmware (`P03ABI`, Secure Boot enabled) |
+| CPU | Intel Core i7-3630QM (4C/8T @ 2.40 GHz, Intel HD Graphics 4000) |
+| RAM | 8 GB DDR3 |
+| OS Disk | 240 GB SATA SSD (Kingston SA400S37240G, GPT) |
+| Data Disk | 1 TB SATA HDD (Seagate/Samsung ST1000LM024, GPT → `ext4` at `/srv/dados`) |
+| Network | Realtek RTL8168e Gigabit Ethernet (`PCI\VEN_10EC&DEV_8168&REV_06`) |
+| Display Constraint | Internal LCD broken; external VGA only initializes after OS graphics drivers load (no BIOS/WinRE/GRUB video) |
+
+## Documentation
+
+1. **[01 — Headless UEFI Boot & Debian 13 `network-console` Install (No BIOS Screen Required)](docs/01-headless-uefi-install.md)**
+   - Booting a USB installer from Windows via one-shot `bcdedit /set {fwbootmgr} bootsequence` (safe fallback to Windows on reboot)
+   - Blind GRUB debugging with a **20s / 60s `sleep + reboot` stopwatch test**
+   - Uncovering the Debian 13 `netboot` trap (`x86_64-efi/grub.cfg` sourcing `/boot/grub/grub.cfg`)
+   - Building a single Secure-Boot-compatible `initrd` with `firmware-realtek` (`rtl_nic`) + `preseed.cfg` for automatic SSH (`network-console`)
+2. **[02 — Post-Install Server Architecture](docs/02-server-architecture.md)**
+   - Storage layout (SSD for OS/Jellyfin DB/cache, 1 TB HDD `ext4` with `nofail` & hardlinks)
+   - `systemd-logind` lid-close ignore, `lm-sensors`, `smartmontools`, `unattended-upgrades`
+   - Tailscale, `qbittorrent-nox`, and Jellyfin + VA-API (`i965-va-driver`)
+
+## Security Note
+
+All configs, IPs, credentials, and identifiers in this repository are sanitized placeholders. Never expose qBittorrent (`:8080`) or Jellyfin (`:8096`) directly to the public internet — use Tailscale for remote access.
