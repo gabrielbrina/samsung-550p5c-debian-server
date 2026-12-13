@@ -24,12 +24,21 @@ Transforming a 2012 **Samsung Series 5 (NP550P5C)** laptop with a **completely b
 1. **[01 — Headless UEFI Boot & Debian 13 `network-console` Install (No BIOS Screen Required)](docs/01-headless-uefi-install.md)**
    - Booting a USB installer from Windows via one-shot `bcdedit /set {fwbootmgr} bootsequence` (safe fallback to Windows on reboot)
    - Blind GRUB debugging with a **20s / 60s `sleep + reboot` stopwatch test**
-   - Uncovering the Debian 13 `netboot` trap (`x86_64-efi/grub.cfg` sourcing `/boot/grub/grub.cfg`)
-   - Building a single Secure-Boot-compatible `initrd` with `firmware-realtek` (`rtl_nic`) + `preseed.cfg` for automatic SSH (`network-console`)
+   - Uncovering the Debian 13 `netboot` traps (`x86_64-efi/grub.cfg` sourcing `/boot/grub/grub.cfg`, `auto=true` URL prompt, and `usrmerge` `lib -> usr/lib` initramfs collision)
+   - Building a clean `extra.cpio.gz` with `firmware-realtek` (`usr/lib/firmware/rtl_nic`) + `preseed.cfg` for automatic SSH (`network-console`)
 2. **[02 — Post-Install Server Architecture](docs/02-server-architecture.md)**
    - Storage layout (SSD for OS/Jellyfin DB/cache, 1 TB HDD `ext4` with `nofail` & hardlinks)
-   - `systemd-logind` lid-close ignore, `lm-sensors`, `smartmontools`, `unattended-upgrades`
+   - `systemd-logind` lid-close ignore, broken LCD backlight disable, `lm-sensors`, `smartmontools`, `unattended-upgrades`
    - Tailscale, `qbittorrent-nox`, and Jellyfin + VA-API (`i965-va-driver`)
+3. **[03 — Troubleshooting Index (Symptom → Root Cause → Fix)](docs/03-troubleshooting-index.md)**
+   - Quick lookup table indexed by exact error messages and boot symptoms
+
+## For AI Agents & Reproducible Scripts
+
+- **[`llms.txt`](llms.txt)** — structured index for LLMs and AI agents
+- **[`AGENTS.md`](AGENTS.md)** — hard invariants and blind-debugging patterns for AI agents
+- **[`scripts/build-headless-usb.sh`](scripts/build-headless-usb.sh)** — builds `extra.cpio.gz` + conditional `grub.cfg`
+- **[`scripts/validate-initramfs.sh`](scripts/validate-initramfs.sh)** — verifies an overlay CPIO does not overwrite Debian 13 `usrmerge` symlinks (`bin`, `sbin`, `lib`, `lib64`)
 
 ## Security Note
 

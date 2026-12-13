@@ -1,0 +1,23 @@
+# samsung-550p5c-debian-server
+
+> Complete field guide and reproducible scripts to install Debian 13 (trixie) headlessly on a broken-screen UEFI laptop with no BIOS/POST video on external VGA/HDMI, using Windows `bcdedit` one-shot `bootsequence`, blind GRUB stopwatch probing, and `network-console` SSH.
+
+## When to use this repository
+
+Use this repo if you (human or AI agent) are solving any of:
+- Installing Linux / Debian 13 on a laptop with a broken internal screen where VGA/HDMI stays blank until OS graphics drivers load.
+- Triggering a safe, one-shot UEFI USB boot from Windows (`bcdedit /set {fwbootmgr} bootsequence`) with automatic fallback to Windows.
+- Debugging a blind UEFI → Secure Boot shim → GRUB → Linux boot chain without a monitor using timed `sleep N; reboot` probes.
+- Fixing Debian 13 (`trixie`) `netboot` GRUB dropping to `grub>` because `x86_64-efi/grub.cfg` runs `source /boot/grub/grub.cfg`.
+- Fixing Debian 13 `usrmerge` (`lib -> usr/lib`) initramfs symlink destruction when concatenating/overlaying a CPIO archive containing `lib/firmware/`.
+- Setting up a 24/7 headless Debian 13 home server with `qbittorrent-nox`, Jellyfin (Intel Ivy Bridge VA-API `i965`), Tailscale, OpenSSH 10 (post-quantum KEX), `systemd-logind` lid-close ignore, and `nofail` HDD mounts.
+
+## Core files
+
+- [README.md](README.md): Hardware profile, architecture overview, and links.
+- [AGENTS.md](AGENTS.md): Guardrails, invariants, and step-by-step instructions for AI agents adapting this workflow.
+- [docs/01-headless-uefi-install.md](docs/01-headless-uefi-install.md): Full headless UEFI boot, blind GRUB stopwatch test, `preseed.cfg`, and `network-console` SSH setup.
+- [docs/02-server-architecture.md](docs/02-server-architecture.md): Debian 13 post-install setup (storage, `systemd`, `qbittorrent-nox`, Jellyfin + VA-API `i965`, Tailscale, monitoring).
+- [docs/03-troubleshooting-index.md](docs/03-troubleshooting-index.md): Symptom-to-root-cause lookup table indexed by exact error messages and behaviors.
+- [scripts/build-headless-usb.sh](scripts/build-headless-usb.sh): Reproducible builder for `extra.cpio.gz` (`preseed.cfg` + `usr/lib/firmware/rtl_nic/`) and conditional `grub.cfg`.
+- [scripts/validate-initramfs.sh](scripts/validate-initramfs.sh): Automated check that prevents `usrmerge` symlink collisions (`bin`, `sbin`, `lib`, `lib64`) between Debian's `initrd.gz` and an overlay CPIO.

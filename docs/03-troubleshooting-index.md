@@ -1,0 +1,16 @@
+# 03 — Troubleshooting Index (Symptom → Root Cause → Fix)
+
+Indexed by exact symptoms and error messages for fast lookup by humans and AI agents.
+
+| Symptom / Error | Root Cause | Verified Fix |
+|---|---|---|
+| External VGA/HDMI stays blank in BIOS, WinRE, and GRUB (only lights up inside Windows) | Laptop firmware routes POST/BIOS output exclusively to the broken internal LCD while its ribbon cable is connected | Keep Windows intact, use `bcdedit /set {fwbootmgr} bootsequence` to boot Debian 13 `netboot` + `network-console` SSH headlessly |
+| `shutdown /r /fw /t 0` fails with Windows error `(203)` | 2012 UEFI firmware does not support `OsIndications` firmware-UI reboot flag | Create a one-shot UEFI boot entry directly via `bcdedit /copy {bootmgr}` + `bootsequence` instead |
+| Debian 13 `netboot` USB boots (Windows doesn't start), broken screen lights up, no DHCP/SSH ever appears | `debian-installer/amd64/grub/x86_64-efi/grub.cfg` ends with `source /boot/grub/grub.cfg`, which did not exist on the USB | Place custom `grub.cfg` at `E:\boot\grub\grub.cfg` (verify with `sleep 20; reboot` stopwatch test) |
+| `grub.cfg` loads, `linux` + `initrd` run, but installer hangs before SSH when `auto=true` is on kernel cmdline | `auto=true` without `url=...` triggers `auto-install` to prompt interactively for a preseed URL even with `/preseed.cfg` in initrd | Remove `auto=true`; use `priority=critical locale=en_US.UTF-8 keymap=us DEBIAN_FRONTEND=text ---` |
+| Kernel boots with overlay `extra.cpio.gz` containing `lib/firmware/rtl_nic/`, never gets DHCP or runs `preseed.cfg` | Debian 13 `initrd.gz` is `usrmerge` (`lib -> usr/lib`). A `lib/` directory entry in the overlay CPIO causes Linux `init/initramfs.c` `clean_path()` to delete the symlink and break `/lib` | Place firmware **only** under `usr/lib/firmware/` (zero top-level `lib/` entry) and verify with `scripts/validate-initramfs.sh` |
+| `diskpart` `clean` returns `Access Denied` on hybrid Debian ISO USB in Windows | Windows holds a read-only handle on the mounted ISO9660 partition | Run `attributes disk clear readonly` then `clean` again in `diskpart`, followed by `convert gpt` + `format fs=fat32 quick` |
+| `apt-get autoremove` after purging GNOME fails with `Refusing to remove sudo` | `sudo` was marked auto-installed as a dependency during install | Run `sudo apt-mark manual sudo openssh-server iproute2 ifupdown network-manager systemd-timesyncd` before `autoremove` |
+| `WARNING: connection is not using a post-quantum key exchange algorithm` | Remote host ran `OpenSSH_for_Windows_9.5` (no ML-KEM-768) while client ran OpenSSH 10.x | Migrating to Debian 13 (`OpenSSH_10.0p2`) automatically negotiates `mlkem768x25519-sha256` |
+| Windows Event 41 (`BugcheckCode=0`) + Event 6008 + BIOS clock drifting ~12h while off | Sudden power loss with degraded/dead laptop battery + weak RTC/CMOS coin cell | Do not rely on old laptop battery as UPS; use a small UPS (also powering router/ONU) and configure `systemd-timesyncd` |
+| Windows ACPI thermal zones report ~28°C while laptop feels warm | ACPI `TZ00`/`TZ01` did not reflect real CPU package temps | Check `lm-sensors` (`coretemp-isa-0000`) on Linux; clean dust & replace thermal paste if >75°C under light load |
