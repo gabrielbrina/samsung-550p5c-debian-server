@@ -1,0 +1,51 @@
+--- a/scripts/backup-to-pcloud.sh
++++ b/scripts/backup-to-pcloud.sh
+@@ -144,6 +144,48 @@
+ canonical_backup_root="$(readlink -m -- "$BACKUP_ROOT")"
+ [[ "$canonical_backup_root" == "${canonical_mount}/"* ]] \
+     || die "BACKUP_ROOT (${canonical_backup_root}) must reside strictly inside ${canonical_mount}/."
++
++# Hard isolation guard: ensure pCloud backups NEVER overlap with two-city restic repos, work dirs, or caches.
++assert_pcloud_source_isolated() {
++    local backup_root_canon="$1"
++    local expected_root="/srv/dados/backups"
++    local real_backup
++    real_backup="$(realpath -m -- "$backup_root_canon")"
++
++    if [[ "$real_backup" != "$expected_root" ]]; then
++        die "pCloud isolation violation: canonical BACKUP_ROOT '${real_backup}' must equal '${expected_root}'."
++    fi
++
++    local -a forbidden=(
++        /srv/dados/offsite
++        /srv/dados/two-city-work
++        /srv/offsite
++        /srv/two-city-jail
++        /var/cache/two-city
++        /var/lib/two-city
++        /root/.cache/restic
++        /etc/two-city-backup
++    )
++
++    local f f_real
++    for f in "${forbidden[@]}"; do
++        f_real="$(realpath -m -- "$f")"
++        if [[ "$real_backup" == "$f_real" || "$real_backup" == "${f_real}/"* || "$f_real" == "${real_backup}/"* ]]; then
++            die "pCloud isolation violation: BACKUP_ROOT '${real_backup}' overlaps forbidden two-city path '${f_real}'."
++        fi
++    done
++
++    # Reject nested bind mounts inside /srv/dados/backups via /proc/self/mountinfo
++    if [[ -r /proc/self/mountinfo ]]; then
++        local mnt
++        while read -r _ _ _ _ mnt _; do
++            if [[ "$mnt" == "${expected_root}/"* ]]; then
++                die "pCloud isolation violation: nested mount detected inside '${expected_root}': '${mnt}'."
++            fi
++        done < /proc/self/mountinfo
++    fi
++}
++assert_pcloud_source_isolated "$canonical_backup_root"
+
+ # Verify rclone config exists and is locked down, then enforce crypt + pCloud EU BEFORE any staging or upload.
+ [[ -f "$RCLONE_CONFIG" && ! -L "$RCLONE_CONFIG" ]] || die "rclone config not found (or is symlink) at ${RCLONE_CONFIG}."

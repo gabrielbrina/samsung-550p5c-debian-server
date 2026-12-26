@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Restricted SSH ForceCommand receiver for two-city restic SFTP-only transport.
+# Usage in sshd_config / authorized_keys:
+#   ForceCommand /usr/local/sbin/two-city-receive /srv/dados/offsite/surface
+#
+# Invariants:
+#   - Permits ONLY the SFTP subsystem request (rejects shells, scp, rsync, arbitrary commands).
+#   - Rejects path traversal, symlinks, and non-absolute repo roots.
+#   - Launches sftp-server with -d <repo_dir> so peer stays scoped to its own repository.
+
+set -Eeuo pipefail
+umask 0077
+
+die() {
+    echo "[two-city-receive] ERROR: $*" >&2
+    exit 1
+}
+
+[[ $# -eq 1 ]] || die "Expected exactly 1 argument (repo directory)."
+REPO_DIR="$1"
+
+[[ "$REPO_DIR" == /* ]] || die "Repository path must be absolute."
+[[ "$REPO_DIR" != *".."* ]] || die "Repository path must not contain '..'."
+[[ "$REPO_DIR" != *"CHANGE_ME"* ]] || die "Repository path contains unresolved placeholder."
+
+# Allow only the two sanctioned incoming repo paths (or override via TWO_CITY_ALLOWED_REPO_ROOTS for tests).
+if [[ -n "${TWO_CITY_ALLOWED_REPO_ROOTS:-}" ]]; then
+    allowed=false
+    IFS=':' read -r -a roots <<< "$TWO_CITY_ALLOWED_REPO_ROOTS"
+    for r in "${roots[@]}"; do
+        if [[ "$REPO_DIR" == "$r" ]]; then
+            allowed=true
+            break
+        fi
+    done
+    "$allowed" || die "Repository path '${REPO_DIR}' is not in allowed roots."
+else
+    case "$REPO_DIR" in
+        /srv/offsite/samsung|/srv/dados/offsite/surface) ;;
+        *) die "Repository path '${REPO_DIR}' is not a sanctioned two-city repo." ;;
+    esac
+fi
+
+[[ -d "$REPO_DIR" && ! -L "$REPO_DIR" ]] || die "Repository directory missing or symlink: ${REPO_DIR}."
+
+# Strictly allow only SFTP subsystem invocation.
+orig_cmd="${SSH_ORIGINAL_COMMAND:-}"
+case "$orig_cmd" in
+    internal-sftp|internal-sftp\ *|/usr/lib/openssh/sftp-server|/usr/lib/ssh/sftp-server|/usr/libexec/openssh/sftp-server|sftp-server)
+        ;;
+    *)
+        die "Refusing disallowed SSH command. Only SFTP is permitted."
+        ;;
+esac
+
+# Reject shell metacharacters even in sftp invocations.
+if [[ "$orig_cmd" == *";"* || "$orig_cmd" == *"|"* || "$orig_cmd" == *"&"* || "$orig_cmd" == *'$'* || "$orig_cmd" == *'`'* || "$orig_cmd" == *".."* ]]; then
+    die "Refusing unsafe characters in SSH_ORIGINAL_COMMAND."
+fi
+
+# Locate sftp-server binary (allow override in offline tests).
+SFTP_BIN="${TWO_CITY_SFTP_SERVER:-}"
+if [[ -z "$SFTP_BIN" ]]; then
+    for cand in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server; do
+        if [[ -x "$cand" ]]; then
+            SFTP_BIN="$cand"
+            break
+        fi
+    done
+fi
+[[ -n "$SFTP_BIN" && -x "$SFTP_BIN" ]] || die "sftp-server binary not found."
+
+exec "$SFTP_BIN" -e -d "$REPO_DIR"

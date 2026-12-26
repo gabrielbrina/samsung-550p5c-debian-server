@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekly two-city restic verify + sample restore (Surface Pro 4 -> Samsung)
+
+[Timer]
+OnCalendar=Sun *-*-* 14:00:00 America/Sao_Paulo
+RandomizedDelaySec=5min
+AccuracySec=1min
+Persistent=true
+Unit=two-city@verify.service
+
+[Install]
+WantedBy=timers.target

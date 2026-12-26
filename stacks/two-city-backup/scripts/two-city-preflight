@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Pre-flight checks for two-city encrypted restic backup.
+# Verifies:
+#   - Env file security (non-symlink, no group/world write) & zero unresolved CHANGE_ME_* placeholders.
+#   - restic >= MIN_RESTIC_VERSION (default 0.18.0).
+#   - Password file exists, non-empty, non-symlink, mode 0600 (no group/world access).
+#   - On role=samsung (or when TWO_CITY_DATA_MOUNT is set): real mountpoint, non-symlink, UUID match.
+#   - Work dir / cache dir / state dir do NOT overlap /srv/dados/backups or incoming repo dir.
+#   - Free disk space >= MIN_FREE_MIB.
+
+set -Eeuo pipefail
+umask 0077
+
+ENV_FILE="${TWO_CITY_ENV_FILE:-/etc/two-city-backup/backup.env}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+die() {
+    echo "[two-city-preflight] ERROR: $*" >&2
+    exit 1
+}
+
+log() {
+    echo "[two-city-preflight] $*"
+}
+
+check_no_symlink_components() {
+    local p="$1"
+    local cur=""
+    IFS='/' read -r -a parts <<< "$p"
+    for part in "${parts[@]}"; do
+        [[ -n "$part" ]] || continue
+        cur="${cur}/${part}"
+        if [[ -L "$cur" ]]; then
+            die "Path component '${cur}' is a symlink."
+        fi
+    done
+}
+
+# Load env file safely
+[[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]] || die "Env file missing or symlink: ${ENV_FILE}"
+env_mode="$(stat -c '%a' "$ENV_FILE")"
+if (( (8#$env_mode & 8#0077) != 0 )); then
+    die "Env file ${ENV_FILE} must not be group/world-accessible (found mode ${env_mode})."
+fi
+# shellcheck source=/dev/null
+source "$ENV_FILE"
+
+# Check required vars and reject CHANGE_ME placeholders
+required_vars=(
+    TWO_CITY_ROLE
+    RESTIC_REPOSITORY
+    RESTIC_PASSWORD_FILE
+    RESTIC_CACHE_DIR
+    TWO_CITY_REPO_ID_FILE
+    TWO_CITY_TAG
+    TWO_CITY_STATE_DIR
+    TWO_CITY_WORK_DIR
+    TWO_CITY_FILES_LIST
+    TWO_CITY_EXCLUDE_FILE
+)
+
+for v in "${required_vars[@]}"; do
+    val="${!v:-}"
+    [[ -n "$val" ]] || die "Required variable '${v}' is empty in ${ENV_FILE}."
+    if [[ "$val" == *"CHANGE_ME"* ]]; then
+        die "Variable '${v}' still contains unresolved CHANGE_ME placeholder."
+    fi
+done
+
+case "$TWO_CITY_ROLE" in
+    samsung|surface) ;;
+    *) die "TWO_CITY_ROLE must be 'samsung' or 'surface' (got '${TWO_CITY_ROLE}')." ;;
+esac
+
+# Check restic binary and minimum version (>= 0.18.0)
+MIN_RESTIC_VERSION="${MIN_RESTIC_VERSION:-0.18.0}"
+command -v restic >/dev/null 2>&1 || die "restic binary not found."
+restic_ver_raw="$(restic version 2>/dev/null || true)"
+python3 - "$restic_ver_raw" "$MIN_RESTIC_VERSION" <<'PY'
+import re, sys
+
+raw, min_ver = sys.argv[1], sys.argv[2]
+m = re.search(r"restic\s+([0-9]+)\.([0-9]+)\.([0-9]+)", raw)
+if not m:
+    raise SystemExit(f"Could not parse restic version from: {raw!r}")
+got = tuple(int(x) for x in m.groups())
+req = tuple(int(x) for x in min_ver.split("."))
+if got < req:
+    raise SystemExit(f"restic {'.'.join(map(str, got))} is older than required {min_ver}")
+PY
+
+# Password file checks
+[[ -f "$RESTIC_PASSWORD_FILE" && ! -L "$RESTIC_PASSWORD_FILE" && -s "$RESTIC_PASSWORD_FILE" ]] \
+    || die "Password file missing, symlink, or empty: ${RESTIC_PASSWORD_FILE}"
+pw_mode="$(stat -c '%a' "$RESTIC_PASSWORD_FILE")"
+if (( (8#$pw_mode & 8#0077) != 0 )); then
+    die "Password file ${RESTIC_PASSWORD_FILE} must be mode 0600 (found ${pw_mode})."
+fi
+
+# Files list & exclude file checks (reject unresolved CHANGE_ME placeholders)
+[[ -f "$TWO_CITY_FILES_LIST" && ! -L "$TWO_CITY_FILES_LIST" ]] \
+    || die "Files allowlist missing or symlink: ${TWO_CITY_FILES_LIST}"
+if grep -q "CHANGE_ME" "$TWO_CITY_FILES_LIST"; then
+    die "Files allowlist ${TWO_CITY_FILES_LIST} contains unresolved CHANGE_ME placeholder."
+fi
+[[ -f "$TWO_CITY_EXCLUDE_FILE" && ! -L "$TWO_CITY_EXCLUDE_FILE" ]] \
+    || die "Exclude file missing or symlink: ${TWO_CITY_EXCLUDE_FILE}"
+
+# Mount & UUID guard (mandatory on Samsung or whenever TWO_CITY_DATA_MOUNT is set)
+DATA_MOUNT="${TWO_CITY_DATA_MOUNT:-}"
+EXPECTED_HDD_UUID="${TWO_CITY_EXPECTED_HDD_UUID:-}"
+if [[ "$TWO_CITY_ROLE" == "samsung" || -n "$DATA_MOUNT" ]]; then
+    [[ -n "$DATA_MOUNT" ]] || die "TWO_CITY_DATA_MOUNT must be set for role=samsung."
+    if [[ "$TWO_CITY_ROLE" == "samsung" && -z "$EXPECTED_HDD_UUID" ]]; then
+        die "TWO_CITY_EXPECTED_HDD_UUID must be set for role=samsung."
+    fi
+    check_no_symlink_components "$DATA_MOUNT"
+    mountpoint -q "$DATA_MOUNT" || die "${DATA_MOUNT} is not mounted. Refusing to run on OS SSD."
+    if [[ -n "$EXPECTED_HDD_UUID" ]]; then
+        actual_uuid="$(findmnt -n -o UUID -- "$DATA_MOUNT" || true)"
+        [[ "$actual_uuid" == "$EXPECTED_HDD_UUID" ]] \
+            || die "HDD UUID mismatch on ${DATA_MOUNT}: expected '${EXPECTED_HDD_UUID}', got '${actual_uuid}'."
+    fi
+fi
+
+# Symlink & pCloud isolation checks on work/cache/state dirs
+check_no_symlink_components "$TWO_CITY_WORK_DIR"
+check_no_symlink_components "$RESTIC_CACHE_DIR"
+check_no_symlink_components "$TWO_CITY_STATE_DIR"
+
+python3 - "$TWO_CITY_WORK_DIR" "$RESTIC_CACHE_DIR" "$TWO_CITY_STATE_DIR" "${TWO_CITY_INCOMING_REPO_DIR:-}" <<'PY'
+from pathlib import Path
+import sys
+
+work, cache, state, incoming = [Path(x).resolve(strict=False) if x else None for x in sys.argv[1:5]]
+pcloud_root = Path("/srv/dados/backups")
+
+def overlaps(a: Path, b: Path) -> bool:
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+for name, p in (("TWO_CITY_WORK_DIR", work), ("RESTIC_CACHE_DIR", cache), ("TWO_CITY_STATE_DIR", state)):
+    if p is None:
+        continue
+    if overlaps(p, pcloud_root):
+        raise SystemExit(f"{name} ({p}) overlaps pCloud staging root ({pcloud_root})!")
+    if incoming and overlaps(p, incoming):
+        raise SystemExit(f"{name} ({p}) overlaps incoming repo dir ({incoming})!")
+PY
+
+# Check free disk space on work dir (or its nearest existing parent)
+check_path="$TWO_CITY_WORK_DIR"
+while [[ ! -e "$check_path" && "$check_path" != "/" ]]; do
+    check_path="$(dirname "$check_path")"
+done
+MIN_FREE_MIB="${MIN_FREE_MIB:-1024}"
+avail_mib="$(df -Pm -- "$check_path" | awk 'NR==2 {print $4}')"
+if [[ ! "$avail_mib" =~ ^[0-9]+$ ]]; then
+    die "Could not determine free space on ${check_path}."
+fi
+if (( avail_mib < MIN_FREE_MIB )); then
+    die "Insufficient free space on ${check_path}: ${avail_mib} MiB < ${MIN_FREE_MIB} MiB."
+fi
+
+log "OK: role=${TWO_CITY_ROLE} restic>=${MIN_RESTIC_VERSION} work=${TWO_CITY_WORK_DIR} free=${avail_mib}MiB"

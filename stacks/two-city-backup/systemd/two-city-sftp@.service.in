@@ -1,0 +1,21 @@
+# Template: dedicated sshd inetd worker for two-city SFTP-only transport.
+
+[Unit]
+Description=Two-city encrypted restic SFTP connection (%i)
+After=tailscaled.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/sshd -i -e -f /etc/two-city-backup/sshd_config
+StandardInput=socket
+StandardError=journal
+TimeoutStopSec=2min
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=CHANGE_ME_INCOMING_REPO_DIR
