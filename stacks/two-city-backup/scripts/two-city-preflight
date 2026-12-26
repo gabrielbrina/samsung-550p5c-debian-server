@@ -111,6 +111,9 @@ DATA_MOUNT="${TWO_CITY_DATA_MOUNT:-}"
 EXPECTED_HDD_UUID="${TWO_CITY_EXPECTED_HDD_UUID:-}"
 if [[ "$TWO_CITY_ROLE" == "samsung" || -n "$DATA_MOUNT" ]]; then
     [[ -n "$DATA_MOUNT" ]] || die "TWO_CITY_DATA_MOUNT must be set for role=samsung."
+    if [[ "$TWO_CITY_ROLE" == "samsung" && -z "$EXPECTED_HDD_UUID" ]]; then
+        die "TWO_CITY_EXPECTED_HDD_UUID must be set for role=samsung."
+    fi
     check_no_symlink_components "$DATA_MOUNT"
     mountpoint -q "$DATA_MOUNT" || die "${DATA_MOUNT} is not mounted. Refusing to run on OS SSD."
     if [[ -n "$EXPECTED_HDD_UUID" ]]; then

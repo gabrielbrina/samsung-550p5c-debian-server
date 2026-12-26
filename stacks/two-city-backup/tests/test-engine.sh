@@ -293,6 +293,12 @@ expect_fail "preflight rejects missing mount" env MOCK_MOUNTED=0 "${SCRIPTS}/two
 # 8. Wrong UUID
 expect_fail "preflight rejects wrong HDD UUID" env MOCK_UUID=wrong-uuid-1234 "${SCRIPTS}/two-city" preflight
 
+# 8b. Empty HDD UUID on samsung role
+ENV_NO_UUID="${TMP}/backup-no-uuid.env"
+sed 's|TWO_CITY_EXPECTED_HDD_UUID=.*|TWO_CITY_EXPECTED_HDD_UUID=|' "$ENV_FILE" > "$ENV_NO_UUID"
+chmod 600 "$ENV_NO_UUID"
+expect_fail "preflight rejects empty HDD UUID on samsung role" env TWO_CITY_ENV_FILE="$ENV_NO_UUID" "${SCRIPTS}/two-city" preflight
+
 # 9. Symlinked workdir
 ln -s "$WORK_DIR" "${TMP}/work-symlink"
 ENV_SYM="${TMP}/backup-sym.env"
