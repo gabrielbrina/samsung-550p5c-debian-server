@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 
 MAX_CSV_BYTES = 32 * 1024 * 1024  # 32 MiB hard ceiling
 DEFAULT_TZ = "America/Sao_Paulo"
+DEFAULT_EXPECTED_HDD_UUID = "4c9f6700-0ed0-4580-8e8d-cb0e5c272ba7"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -522,6 +523,10 @@ def generate_sunday_edition(
     tz = ZoneInfo(DEFAULT_TZ)
     date_str = edition_date or dt.datetime.now(tz).strftime("%Y-%m-%d")
     dt.date.fromisoformat(date_str)  # validate YYYY-MM-DD
+
+    if data_mount is not None and not expected_uuid:
+        if os.path.normpath(str(data_mount)) == "/srv/dados":
+            expected_uuid = DEFAULT_EXPECTED_HDD_UUID
 
     canon_out = validate_output_location(output_dir, data_mount, expected_uuid)
     stem = f"BRINA-Sunday-{date_str}"

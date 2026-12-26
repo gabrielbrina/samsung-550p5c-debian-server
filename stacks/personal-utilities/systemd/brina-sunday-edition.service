@@ -10,6 +10,7 @@ ConditionPathExists=/opt/personal-utilities/scripts/sunday_edition.py
 Type=oneshot
 User=brina-sunday
 Group=brina-sunday
+Environment=EXPECTED_HDD_UUID=4c9f6700-0ed0-4580-8e8d-cb0e5c272ba7
 EnvironmentFile=-/etc/default/brina-sunday-edition
 ExecStart=/usr/bin/python3 -B /opt/personal-utilities/scripts/sunday_edition.py \
     --catalog-db /run/brinabooks-index/catalog.sqlite3 \
