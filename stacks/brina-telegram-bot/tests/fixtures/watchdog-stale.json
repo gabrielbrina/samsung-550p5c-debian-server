@@ -1,35 +1,31 @@
 {
-  "schema_version": 1,
-  "generated_at": "2026-12-25T12:00:00+00:00",
-  "cpu_c": 49.0,
-  "ssd": {
-    "smart": "PASSED",
-    "temp_c": 35,
-    "total_bytes": 240057409536,
-    "free_bytes": 160000000000
-  },
-  "hdd": {
-    "mounted": true,
-    "uuid_ok": true,
-    "smart": "PASSED",
-    "temp_c": 32,
-    "total_bytes": 1000204886016,
-    "free_bytes": 610000000000
-  },
+  "alerts": [],
   "backup": {
-    "attempt_at": "2026-12-24T05:00:00+00:00",
-    "result": "ok",
-    "run_id": "2026-12-24-050000",
-    "verified_at": "2026-12-24T05:03:50+00:00",
-    "daily_cryptcheck": "ok",
-    "weekly_cryptcheck": "skipped",
-    "remote_marker": true
+    "brinabooks_latest": "2026-12-24T04:35:00+00:00",
+    "brinabooks_ok": true,
+    "pcloud_complete": true,
+    "pcloud_run_id": "2026-12-24-050000",
+    "pcloud_verified": true
   },
-  "books": {
-    "snapshot_at": "2026-12-24T04:35:00+00:00"
+  "cpu_c": 49.0,
+  "generated_at": "2026-12-25T12:00:00+00:00",
+  "hdd": {
+    "free_bytes": 610000000000,
+    "mounted": true,
+    "path": "/srv/dados",
+    "smart": "PASSED",
+    "total_bytes": 1000204886016,
+    "used_pct": 39.0,
+    "uuid_ok": true
   },
-  "torrents": {
-    "download_bps": 0,
-    "upload_bps": 0
+  "healthy": true,
+  "schema": 1,
+  "ssd": {
+    "free_bytes": 160000000000,
+    "mounted": true,
+    "path": "/",
+    "smart": "PASSED",
+    "total_bytes": 240057409536,
+    "used_pct": 33.3
   }
 }

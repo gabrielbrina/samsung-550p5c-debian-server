@@ -96,7 +96,7 @@ def load_health_snapshot(
     if not isinstance(data, dict):
         return HealthSnapshot(False, True, "JSON de saúde não é objeto", None, None)
 
-    schema = data.get("schema_version")
+    schema = data.get("schema") if "schema" in data else data.get("schema_version")
     if type(schema) is not int or schema != 1:
         return HealthSnapshot(False, True, f"schema inesperado ({schema!r})", None, None)
 
@@ -259,13 +259,17 @@ class CommandHandler:
         ssd_free = _format_bytes(ssd.get("free_bytes"))
         ssd_total = _format_bytes(ssd.get("total_bytes"))
         ssd_smart = ssd.get("smart", "n/d")
-        ssd_temp = f"{ssd['temp_c']}°C" if type(ssd.get("temp_c")) in (int, float) else "n/d"
-        lines.append(f"- SSD (/): SMART={ssd_smart}, temp={ssd_temp}, {ssd_free} livres / {ssd_total}")
+        ssd_used = f"{ssd['used_pct']}%" if type(ssd.get("used_pct")) in (int, float) else "n/d"
+        ssd_temp = f", temp={ssd['temp_c']}°C" if type(ssd.get("temp_c")) in (int, float) else ""
+        lines.append(
+            f"- SSD (/): SMART={ssd_smart}, uso={ssd_used}{ssd_temp}, {ssd_free} livres / {ssd_total}"
+        )
 
         mounted = hdd.get("mounted")
         uuid_ok = hdd.get("uuid_ok")
         hdd_smart = hdd.get("smart", "n/d")
-        hdd_temp = f"{hdd['temp_c']}°C" if type(hdd.get("temp_c")) in (int, float) else "n/d"
+        hdd_used = f"{hdd['used_pct']}%" if type(hdd.get("used_pct")) in (int, float) else "n/d"
+        hdd_temp = f", temp={hdd['temp_c']}°C" if type(hdd.get("temp_c")) in (int, float) else ""
         if mounted is False:
             lines.append(f"- HDD (/srv/dados): NÃO MONTADO (uuid_ok={uuid_ok}, SMART={hdd_smart})")
         else:
@@ -273,7 +277,7 @@ class CommandHandler:
             hdd_total = _format_bytes(hdd.get("total_bytes"))
             lines.append(
                 f"- HDD (/srv/dados): montado={mounted}, uuid_ok={uuid_ok}, "
-                f"SMART={hdd_smart}, temp={hdd_temp}, {hdd_free} livres / {hdd_total}"
+                f"SMART={hdd_smart}, uso={hdd_used}{hdd_temp}, {hdd_free} livres / {hdd_total}"
             )
         return "\n".join(lines)
 
@@ -287,15 +291,18 @@ class CommandHandler:
         backup = snap.data.get("backup") if isinstance(snap.data.get("backup"), dict) else {}
         books = snap.data.get("books") if isinstance(snap.data.get("books"), dict) else {}
 
-        lines.append(f"- Última tentativa: {backup.get('attempt_at', 'n/d')}")
-        lines.append(f"- Run ID: {backup.get('run_id', 'n/d')}")
-        lines.append(f"- Resultado final: {backup.get('result', 'n/d')}")
+        pcloud_run_id = backup.get("pcloud_run_id") or backup.get("run_id") or "n/d"
+        pcloud_verified = backup.get("pcloud_verified", backup.get("verified_at", "n/d"))
+        pcloud_complete = backup.get("pcloud_complete", backup.get("remote_marker", "n/d"))
+        brinabooks_ok = backup.get("brinabooks_ok", "n/d")
+        brinabooks_latest = backup.get("brinabooks_latest") or books.get("snapshot_at") or "n/d"
+
+        lines.append(f"- pCloud Run ID: {pcloud_run_id}")
         # Keep .verified separate from final completion/remote publication per backup-to-pcloud.sh.
-        lines.append(f"- Marcador .verified: {backup.get('verified_at', 'n/d')}")
-        lines.append(f"- cryptcheck diário: {backup.get('daily_cryptcheck', 'n/d')}")
-        lines.append(f"- cryptcheck semanal: {backup.get('weekly_cryptcheck', 'n/d')}")
-        lines.append(f"- Marcador remoto publicado: {backup.get('remote_marker', 'n/d')}")
-        lines.append(f"- Snapshot BrinaBooks: {books.get('snapshot_at', 'n/d')}")
+        lines.append(f"- pCloud .verified: {pcloud_verified}")
+        lines.append(f"- pCloud completo: {pcloud_complete}")
+        lines.append(f"- BrinaBooks ok: {brinabooks_ok}")
+        lines.append(f"- BrinaBooks snapshot: {brinabooks_latest}")
         return "\n".join(lines)
 
     def cmd_saude(self) -> str:
@@ -305,11 +312,15 @@ class CommandHandler:
             lines.append("- Métricas de CPU/SMART indisponíveis no momento.")
             return "\n".join(lines)
 
+        healthy = snap.data.get("healthy")
+        alerts = snap.data.get("alerts") if isinstance(snap.data.get("alerts"), list) else []
         cpu_c = snap.data.get("cpu_c")
         cpu_text = f"{cpu_c}°C" if type(cpu_c) in (int, float) else "n/d"
         ssd = snap.data.get("ssd") if isinstance(snap.data.get("ssd"), dict) else {}
         hdd = snap.data.get("hdd") if isinstance(snap.data.get("hdd"), dict) else {}
 
+        lines.append(f"- Healthy: {healthy if type(healthy) is bool else 'n/d'}")
+        lines.append(f"- Alertas: {', '.join(str(a) for a in alerts) if alerts else 'nenhum'}")
         lines.append(f"- CPU: {cpu_text}")
         lines.append(f"- SSD SMART: {ssd.get('smart', 'n/d')}")
         lines.append(f"- HDD montado: {hdd.get('mounted', 'n/d')} | uuid_ok: {hdd.get('uuid_ok', 'n/d')}")
@@ -319,14 +330,20 @@ class CommandHandler:
     def cmd_livros(self) -> str:
         timeout = self._config.local_probe_timeout_seconds
         snap = self._health()
+        backup = (
+            snap.data.get("backup")
+            if (snap.ok and snap.data and isinstance(snap.data.get("backup"), dict))
+            else {}
+        )
         books = (snap.data.get("books") if (snap.ok and snap.data and isinstance(snap.data.get("books"), dict)) else {})
+        snapshot_at = backup.get("brinabooks_latest") or books.get("snapshot_at") or "n/d"
         lines = [
             "Livros:",
             f"- brinabooks.service: {self._systemd_show('brinabooks.service', timeout)}",
             f"- brinabooks-backup.timer: {self._systemd_show('brinabooks-backup.timer', timeout)}",
             f"- BrinaBooks (:8787): {self._http_probe('brinabooks', timeout)}",
             f"- BookOrbit (:8788): {self._http_probe('bookorbit', timeout)}",
-            f"- Último snapshot: {books.get('snapshot_at', 'n/d')}",
+            f"- Último snapshot: {snapshot_at}",
         ]
         if not snap.ok or snap.stale:
             lines.append(f"- {self._health_banner(snap)}")

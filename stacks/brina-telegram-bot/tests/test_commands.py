@@ -60,18 +60,25 @@ class TestCommands(unittest.TestCase):
 
         disco = h.handle("/disco")
         self.assertIn("SMART=PASSED", disco)
+        self.assertIn("uso=31.3%", disco)
+        self.assertIn("uso=38.0%", disco)
         self.assertIn("uuid_ok=True", disco)
 
         backup = h.handle("/backup")
-        self.assertIn("Marcador .verified: 2026-12-25T05:04:12+00:00", backup)
-        self.assertIn("Marcador remoto publicado: True", backup)
-        self.assertIn("cryptcheck diário: ok", backup)
-        self.assertIn("cryptcheck semanal: ok", backup)
+        self.assertIn("pCloud Run ID: 2026-12-25-050000", backup)
+        self.assertIn("pCloud .verified: True", backup)
+        self.assertIn("pCloud completo: True", backup)
+        self.assertIn("BrinaBooks ok: True", backup)
+        self.assertIn("BrinaBooks snapshot: 2026-12-25T04:35:00+00:00", backup)
 
-        self.assertIn("CPU: 51.5°C", h.handle("/saude"))
+        saude = h.handle("/saude")
+        self.assertIn("Healthy: True", saude)
+        self.assertIn("Alertas: nenhum", saude)
+        self.assertIn("CPU: 51.5°C", saude)
         self.assertIn("BrinaBooks (:8787): HTTP 200", h.handle("/livros"))
         self.assertIn("BookOrbit (:8788): HTTP 200", h.handle("/livros"))
-        self.assertIn("Download: 1.0 MiB/s", h.handle("/torrents"))
+        self.assertIn("Último snapshot: 2026-12-25T04:35:00+00:00", h.handle("/livros"))
+        self.assertIn("Download: n/d", h.handle("/torrents"))
 
     def test_stale_watchdog_flagged(self) -> None:
         h = self._handler(FIXTURES / "watchdog-stale.json")
@@ -83,8 +90,11 @@ class TestCommands(unittest.TestCase):
         disco = h.handle("/disco")
         self.assertIn("NÃO MONTADO", disco)
         backup = h.handle("/backup")
-        self.assertIn("Resultado final: failed", backup)
-        self.assertIn("Marcador remoto publicado: False", backup)
+        self.assertIn("pCloud .verified: False", backup)
+        self.assertIn("pCloud completo: False", backup)
+        saude = h.handle("/saude")
+        self.assertIn("Healthy: False", saude)
+        self.assertIn("hdd-missing", saude)
 
     def test_missing_and_oversized_health_json_fail_safe(self) -> None:
         missing = load_health_snapshot(Path("/nonexistent/brina/status.json"), clock=lambda: NOW_TS)

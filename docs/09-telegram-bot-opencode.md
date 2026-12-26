@@ -18,12 +18,12 @@ O bot lê o JSON sanitizado produzido pelo Passo 1 em:
 ```
 
 Regras de leitura fail-safe (`commands.py`):
-- `schema_version` deve ser exatamente `1` (inteiro).
+- `schema` deve ser exatamente `1` (inteiro; tolera `schema_version: 1` como fallback).
 - Tamanho máximo: `16 KiB` (`16384` bytes).
 - Idade máxima: `900` segundos (`15 min`).
 - Se o arquivo estiver ausente, ilegível, acima de 16 KiB, com JSON inválido, schema diferente ou desatualizado, os comandos respondem com banner claro de indisponibilidade/desatualização em vez de falhar ou inventar dados.
 
-Campos consumidos: `cpu_c`, `ssd.{smart,temp_c,total_bytes,free_bytes}`, `hdd.{mounted,uuid_ok,smart,temp_c,total_bytes,free_bytes}`, `backup.{attempt_at,result,run_id,verified_at,daily_cryptcheck,weekly_cryptcheck,remote_marker}`, `books.snapshot_at` e `torrents.{download_bps,upload_bps}`.
+Campos consumidos (contrato canônico do Passo 1): `schema`, `generated_at`, `healthy`, `alerts`, `cpu_c`, `ssd.{path,mounted,smart,used_pct,total_bytes,free_bytes}`, `hdd.{path,mounted,uuid_ok,smart,used_pct,total_bytes,free_bytes}`, `backup.{brinabooks_ok,brinabooks_latest,pcloud_run_id,pcloud_verified,pcloud_complete}` (e opcionais `ssd.temp_c`, `hdd.temp_c`, `books.snapshot_at`, `torrents.{download_bps,upload_bps}` caso presentes).
 
 ## Segurança e autenticação (fail-closed)
 
