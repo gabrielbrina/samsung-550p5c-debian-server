@@ -32,6 +32,13 @@ Transforming a 2012 **Samsung Series 5 (NP550P5C)** laptop with a **completely b
    - Tailscale, `qbittorrent-nox`, and Jellyfin + VA-API (`i965-va-driver`)
 3. **[03 — Troubleshooting Index (Symptom → Root Cause → Fix)](docs/03-troubleshooting-index.md)**
    - Quick lookup table indexed by exact error messages and boot symptoms
+4. **[04 — Encrypted pCloud EU Backups (`rclone crypt`)](docs/04-encrypted-pcloud-backups.md)**
+   - Automated off-SSD staging on `/srv/dados/backups/` and encrypted `rclone crypt` backups to pCloud EU (`eapi.pcloud.com`) with `cryptcheck` verification and restore drills
+5. **[05 — Omarchy Server Watch List, MAM-Safe qBittorrent Blueprint & Cutover Prep](docs/05-omarchy-server-watch-and-prep.md)**
+   - Current stay-on-Debian-13 decision, `plans/server.md` release gates, MyAnonamouse qBittorrent pinning (`5.0.1–5.2.x`, 1 active client), and blind-safe cutover checklist
+6. **[06 — IPv6 Privacy for MAM (RFC 7217 `stable-privacy` MAC-Leak Fix)](docs/06-ipv6-privacy-mam.md)**
+   - Eliminates EUI-64 (`ff:fe`) MAC leaks on IPv6 using RFC 7217 `stable-privacy` without rotating outbound addresses or risking headless SSH access
+7. **[07 — Roadmap 2027 (`samsung-server`)](docs/07-roadmap-2027.md)** — priorização prática (cofre de senhas, BRINA Home, bot Telegram, backup cruzado e utilidades pessoais)
 
 ## For AI Agents & Reproducible Scripts
 

@@ -1,0 +1,31 @@
+[Unit]
+Description=Encrypted off-site backup of Samsung 550P5C configs and DBs to pCloud EU
+After=network-online.target brinabooks-backup.service srv-dados.mount
+Wants=network-online.target
+RequiresMountsFor=/srv/dados
+AssertPathIsMountPoint=/srv/dados
+BindsTo=srv-dados.mount
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+Environment=RCLONE_CONFIG=/root/.config/rclone/rclone.conf
+ExecStart=/usr/local/sbin/backup-to-pcloud.sh
+TimeoutStartSec=30min
+TimeoutStopSec=2min
+Restart=on-failure
+RestartSec=10min
+Nice=10
+IOSchedulingClass=idle
+
+# Hardening (test against SQLite WAL/SHM and rclone token refresh before enabling timer)
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=-/srv/dados/backups /run -/root/.config/rclone

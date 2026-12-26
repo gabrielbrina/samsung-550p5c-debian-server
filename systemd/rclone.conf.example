@@ -1,0 +1,19 @@
+# Example rclone configuration for Samsung 550P5C encrypted pCloud EU backups.
+# Place the real file at /root/.config/rclone/rclone.conf with chmod 600.
+# NEVER commit the real rclone.conf, OAuth tokens, or crypt passwords to Git.
+
+[pcloud]
+type = pcloud
+hostname = eapi.pcloud.com
+token = {"access_token":"<REPLACE_VIA_RCLONE_AUTHORIZE_PCLOUD>","token_type":"bearer","expiry":"0001-01-01T00:00:00Z"}
+
+[pcloud-crypt]
+type = crypt
+remote = pcloud:samsung-550p5c-vault
+filename_encryption = standard
+directory_name_encryption = true
+no_data_encryption = false
+# Generate both values interactively with `rclone config` (obscured by rclone).
+# Save the plaintext password and salt in KeePassXC / Vaultwarden + offline backup!
+password = <OBSCURED_PASSWORD_FROM_RCLONE_CONFIG>
+password2 = <OBSCURED_SALT_FROM_RCLONE_CONFIG>

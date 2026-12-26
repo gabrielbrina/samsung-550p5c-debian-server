@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily encrypted backup to pCloud EU (runs after brinabooks-backup.timer at 04:35)
+
+[Timer]
+OnCalendar=*-*-* 05:00:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
