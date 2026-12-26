@@ -1,0 +1,25 @@
+[Unit]
+Description=Personal Utilities Docker Compose service (%i)
+After=docker.service network-online.target local-fs.target
+Wants=network-online.target
+Requires=docker.service
+ConditionPathExists=/opt/personal-utilities/docker-compose.yml
+ConditionPathExists=/etc/default/personal-utilities
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/personal-utilities
+EnvironmentFile=/etc/default/personal-utilities
+# Foreground mode so systemd tracks lifecycle cleanly; restart: "no" in compose.
+ExecStartPre=/usr/bin/docker compose --env-file /etc/default/personal-utilities -f /opt/personal-utilities/docker-compose.yml config --quiet
+ExecStart=/usr/bin/docker compose --env-file /etc/default/personal-utilities -f /opt/personal-utilities/docker-compose.yml up --no-deps --force-recreate %i
+ExecStop=/usr/bin/docker compose --env-file /etc/default/personal-utilities -f /opt/personal-utilities/docker-compose.yml stop -t 20 %i
+Restart=on-failure
+RestartSec=15s
+TimeoutStartSec=120s
+TimeoutStopSec=45s
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

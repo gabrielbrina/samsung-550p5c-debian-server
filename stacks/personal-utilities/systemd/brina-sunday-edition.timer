@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly schedule for BRINA Sunday Edition (Sundays 07:15 BRT)
+
+[Timer]
+OnCalendar=Sun *-*-* 07:15:00 America/Sao_Paulo
+Persistent=true
+RandomizedDelaySec=60
+Unit=brina-sunday-edition.service
+
+[Install]
+WantedBy=timers.target
