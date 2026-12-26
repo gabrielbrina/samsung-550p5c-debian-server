@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekly two-city restic forget/prune (Surface Pro 4 -> Samsung; requires passing verify)
+
+[Timer]
+OnCalendar=Sun *-*-* 18:00:00 America/Sao_Paulo
+RandomizedDelaySec=5min
+AccuracySec=1min
+Persistent=true
+Unit=two-city@retain.service
+
+[Install]
+WantedBy=timers.target

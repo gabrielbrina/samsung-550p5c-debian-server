@@ -1,0 +1,8 @@
+# /etc/ssh/two-city/authorized_keys (root:root, mode 0644 on 0755 dir, owned by root so peer cannot edit)
+# Separate from ~/.ssh/authorized_keys. Use ONE distinct Ed25519 key per direction.
+#
+# On Surface Pro 4 (accepting Samsung -> /srv/offsite/samsung):
+# restrict,from="CHANGE_ME_SAMSUNG_TAILSCALE_IPV4",command="/usr/local/sbin/two-city-receive /srv/offsite/samsung" ssh-ed25519 CHANGE_ME_SAMSUNG_PUBKEY samsung-to-surface
+#
+# On Samsung 550P5C (accepting Surface -> /srv/dados/offsite/surface):
+# restrict,from="CHANGE_ME_SURFACE_TAILSCALE_IPV4",command="/usr/local/sbin/two-city-receive /srv/dados/offsite/surface" ssh-ed25519 CHANGE_ME_SURFACE_PUBKEY surface-to-samsung

@@ -1,0 +1,17 @@
+# Template: rendered by `install.sh` replacing CHANGE_ME_LOCAL_TAILSCALE_IPV4 and 2222.
+# Binds ONLY to the host's Tailscale IPv4 address (never 0.0.0.0 or [::]).
+
+[Unit]
+Description=Two-city encrypted restic SFTP socket (Tailscale only)
+After=tailscaled.service network-online.target
+Requires=tailscaled.service
+
+[Socket]
+ListenStream=CHANGE_ME_LOCAL_TAILSCALE_IPV4:2222
+Accept=yes
+MaxConnections=8
+FreeBind=yes
+ReusePort=no
+
+[Install]
+WantedBy=sockets.target

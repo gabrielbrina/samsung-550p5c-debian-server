@@ -1,0 +1,29 @@
+# /etc/two-city-backup/ssh_config (root:root, mode 0600)
+# Used exclusively by `two-city` (restic sftp backend) over Tailscale IPv4.
+# Replace CHANGE_ME_* values before running `two-city preflight`.
+
+Host two-city-peer
+    HostName CHANGE_ME_PEER_TAILSCALE_IPV4
+    Port 2222
+    User CHANGE_ME_REMOTE_USER
+    IdentityFile /etc/two-city-backup/id_ed25519
+    IdentitiesOnly yes
+    IdentityAgent none
+    UserKnownHostsFile /etc/two-city-backup/known_hosts
+    GlobalKnownHostsFile /dev/null
+    StrictHostKeyChecking yes
+    HostKeyAlgorithms ssh-ed25519
+    BatchMode yes
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PubkeyAuthentication yes
+    ForwardAgent no
+    ForwardX11 no
+    ClearAllForwardings yes
+    RequestTTY no
+    PermitLocalCommand no
+    Compression no
+    ConnectTimeout 20
+    ServerAliveInterval 30
+    ServerAliveCountMax 4
+    AddressFamily inet

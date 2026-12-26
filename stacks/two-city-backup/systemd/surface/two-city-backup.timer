@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily two-city encrypted restic backup (Surface Pro 4 -> Samsung)
+
+[Timer]
+OnCalendar=*-*-* 10:00:00 America/Sao_Paulo
+RandomizedDelaySec=5min
+AccuracySec=1min
+Persistent=true
+Unit=two-city@backup.service
+
+[Install]
+WantedBy=timers.target

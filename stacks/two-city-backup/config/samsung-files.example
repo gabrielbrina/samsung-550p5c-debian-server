@@ -1,0 +1,15 @@
+# Samsung 550P5C -> Surface Pro 4 essential backup allowlist
+# Copy to /etc/two-city-backup/files (root:root, mode 0600)
+# One absolute path per line. Never list /srv/dados/offsite, /srv/dados/backups, media libraries, or caches.
+
+/etc/default/samsung-backup
+/etc/two-city-backup/backup.env
+/etc/fstab
+/etc/jellyfin
+/etc/systemd/system/samsung-backup.service
+/etc/systemd/system/samsung-backup.timer
+/etc/systemd/system/brinabooks-backup.service
+/etc/systemd/system/brinabooks-backup.timer
+/etc/systemd/system/two-city@.service
+/etc/systemd/system/two-city-sftp.socket
+/etc/systemd/system/two-city-sftp@.service

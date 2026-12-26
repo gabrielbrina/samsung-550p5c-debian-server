@@ -1,0 +1,42 @@
+# /etc/two-city-backup/sshd_config (root:root, mode 0600)
+# Dedicated sshd instance spawned by two-city-sftp@.service (inetd mode via socket activation).
+# Bound strictly to the local Tailscale IPv4 address via two-city-sftp.socket.
+# Replace CHANGE_ME_* values before enabling two-city-sftp.socket.
+
+HostKey /etc/two-city-backup/ssh_host_ed25519_key
+HostKeyAlgorithms ssh-ed25519
+
+AuthorizedKeysFile /etc/ssh/two-city/authorized_keys
+StrictModes yes
+PermitRootLogin no
+AllowUsers CHANGE_ME_INCOMING_USER
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+UsePAM no
+PermitEmptyPasswords no
+
+AllowTcpForwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitUserRC no
+PermitTTY no
+GatewayPorts no
+PrintMotd no
+PrintLastLog no
+DebianBanner no
+LogLevel VERBOSE
+SyslogFacility AUTHPRIV
+
+MaxAuthTries 2
+MaxSessions 4
+LoginGraceTime 20s
+ClientAliveInterval 30
+ClientAliveCountMax 3
+
+# Force strictly scoped SFTP-only wrapper (rejects shells, exec, scp, rsync, traversal)
+ForceCommand /usr/local/sbin/two-city-receive CHANGE_ME_INCOMING_REPO_DIR

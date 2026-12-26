@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# Main CLI for two-city encrypted restic cross-backup (Samsung <-> Surface Pro 4).
+# Usage: two-city {preflight|init|backup|verify|retain|status|restore} [args...]
+#
+# Invariants:
+#   - Uses native restic (>=0.18.0, repository format 2) over dedicated Tailscale SFTP.
+#   - Validates repository.id match before backup/verify/retain/restore.
+#   - Refuses `retain` (forget/prune) unless last `verify` succeeded within MAX_VERIFY_AGE_HOURS.
+#   - Never follows symlinks and never prints passwords or secret values.
+
+set -Eeuo pipefail
+umask 0077
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${TWO_CITY_ENV_FILE:-/etc/two-city-backup/backup.env}"
+CMD="${1:-}"
+shift || true
+
+die() {
+    echo "[two-city] ERROR: $*" >&2
+    exit 1
+}
+
+log() {
+    printf '%s [two-city] %s\n' "$(date -Is)" "$*"
+}
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: two-city <command> [args...]
+Commands:
+  preflight                Run pre-flight checks without touching the repository
+  init                     Initialize restic repository (format 2) and record repository.id
+  backup                   Stage essential files and push encrypted restic snapshot
+  verify                   Run restic check + sample restore drill and record verify status
+  retain                   Run restic forget --prune (REFUSES if last verify failed or is stale)
+  status                   Show repository config summary and last verify status
+  restore <snap> <target>  Restore a snapshot into an empty private directory
+EOF
+    exit 1
+}
+
+[[ -n "$CMD" ]] || usage
+
+if [[ "$CMD" == "preflight" ]]; then
+    exec "${SCRIPT_DIR}/two-city-preflight"
+fi
+
+# Run preflight before any repository operation
+"${SCRIPT_DIR}/two-city-preflight"
+
+# shellcheck source=/dev/null
+set -a
+source "$ENV_FILE"
+set +a
+
+export RESTIC_REPOSITORY
+export RESTIC_PASSWORD_FILE
+export RESTIC_CACHE_DIR
+
+# Configure dedicated SSH/SFTP transport when using sftp: backend
+RESTIC_SSH_ARGS=()
+if [[ "$RESTIC_REPOSITORY" == sftp:* && -n "${TWO_CITY_SSH_CONFIG:-}" ]]; then
+    RESTIC_SSH_ARGS=(-o "sftp.command=ssh -F ${TWO_CITY_SSH_CONFIG} ${TWO_CITY_SSH_HOST_ALIAS:-two-city-peer} -s sftp")
+fi
+
+# Exclusive lock across backup/verify/retain/init
+mkdir -p "$TWO_CITY_STATE_DIR" "$RESTIC_CACHE_DIR" "$TWO_CITY_WORK_DIR"
+LOCK_FILE="${TWO_CITY_LOCK_FILE:-/run/two-city-backup.lock}"
+exec 9>"$LOCK_FILE"
+flock -n 9 || die "Another two-city operation is already running (${LOCK_FILE})."
+
+STATUS_FILE="${TWO_CITY_STATE_DIR}/last-verify.json"
+
+assert_repo_id_match() {
+    [[ -f "$TWO_CITY_REPO_ID_FILE" && ! -L "$TWO_CITY_REPO_ID_FILE" && -s "$TWO_CITY_REPO_ID_FILE" ]] \
+        || die "Repository ID pin missing or empty: ${TWO_CITY_REPO_ID_FILE}. Run 'two-city init' first."
+    local expected actual
+    expected="$(tr -d '[:space:]' < "$TWO_CITY_REPO_ID_FILE")"
+    actual="$(restic "${RESTIC_SSH_ARGS[@]}" cat config | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')" \
+        || die "Failed to read restic repository config (check password/connectivity)."
+    if [[ -z "$actual" || "$actual" != "$expected" ]]; then
+        die "Repository ID mismatch (expected '${expected}', got '${actual}'). Refusing operation."
+    fi
+}
+
+assert_verify_fresh_and_ok() {
+    local max_age_h="${MAX_VERIFY_AGE_HOURS:-24}"
+    [[ -f "$STATUS_FILE" ]] || die "No verify status found (${STATUS_FILE}). Refusing retain/prune."
+    python3 - "$STATUS_FILE" "$max_age_h" <<'PY'
+from datetime import datetime, timezone
+import json, sys
+
+path, max_age_h = sys.argv[1], int(sys.argv[2])
+data = json.load(open(path, encoding="utf-8"))
+if not data.get("ok"):
+    raise SystemExit(f"Last verify did not pass: {data.get('error', 'unknown error')}")
+ts = data.get("verified_at", "")
+dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+age_h = (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds() / 3600.0
+if age_h > max_age_h:
+    raise SystemExit(f"Last verify is too old ({age_h:.1f}h > {max_age_h}h). Refusing retain/prune.")
+PY
+}
+
+case "$CMD" in
+    init)
+        log "Initializing restic repository (format 2)..."
+        restic "${RESTIC_SSH_ARGS[@]}" init --repository-version 2
+        repo_id="$(restic "${RESTIC_SSH_ARGS[@]}" cat config | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')"
+        [[ -n "$repo_id" ]] || die "Initialized repo returned empty id."
+        printf '%s\n' "$repo_id" > "$TWO_CITY_REPO_ID_FILE"
+        chmod 600 "$TWO_CITY_REPO_ID_FILE"
+        log "Repository initialized and pinned: ${repo_id}"
+        ;;
+
+    backup)
+        assert_repo_id_match
+        stage_dir="$(mktemp -d "${TWO_CITY_WORK_DIR}/stage.XXXXXXXX")"
+        cleanup_stage() { rm -rf -- "$stage_dir"; }
+        trap cleanup_stage EXIT
+
+        if [[ "$TWO_CITY_ROLE" == "samsung" ]]; then
+            python3 "${SCRIPT_DIR}/stage-samsung.py" --dest "$stage_dir" --files-list "$TWO_CITY_FILES_LIST"
+        else
+            python3 "${SCRIPT_DIR}/stage-surface.py" --dest "$stage_dir" --files-list "$TWO_CITY_FILES_LIST"
+        fi
+
+        log "Running restic backup (tag=${TWO_CITY_TAG})..."
+        restic "${RESTIC_SSH_ARGS[@]}" backup \
+            --tag "$TWO_CITY_TAG" \
+            --exclude-file "$TWO_CITY_EXCLUDE_FILE" \
+            --one-file-system \
+            "$stage_dir"
+        log "Backup complete for role=${TWO_CITY_ROLE}."
+        ;;
+
+    verify)
+        assert_repo_id_match
+        log "Running restic check..."
+        restic "${RESTIC_SSH_ARGS[@]}" check --read-data
+
+        latest_snap="$(restic "${RESTIC_SSH_ARGS[@]}" snapshots --latest 1 --tag "$TWO_CITY_TAG" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1]["id"] if d else "")')"
+        [[ -n "$latest_snap" ]] || die "No snapshot found with tag '${TWO_CITY_TAG}'."
+
+        restore_dir="$(mktemp -d "${TWO_CITY_WORK_DIR}/verify.XXXXXXXX")"
+        cleanup_restore() { rm -rf -- "$restore_dir"; }
+        trap cleanup_restore EXIT
+
+        log "Restoring sample snapshot ${latest_snap} into private temp dir..."
+        restic "${RESTIC_SSH_ARGS[@]}" restore "$latest_snap" --target "$restore_dir"
+
+        sample_root="$(python3 - "$restore_dir" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+matches = sorted(root.rglob("SHA256SUMS"))
+if not matches:
+    raise SystemExit("No SHA256SUMS found in restored snapshot.")
+print(matches[0].parent)
+PY
+)"
+        python3 "${SCRIPT_DIR}/verify-restore.py" \
+            --root "$sample_root" \
+            --role "$TWO_CITY_ROLE" \
+            --status-file "$STATUS_FILE" \
+            --snapshot-id "$latest_snap"
+        log "Verify complete and recorded: ${STATUS_FILE}"
+        ;;
+
+    retain)
+        assert_repo_id_match
+        assert_verify_fresh_and_ok
+        log "Applying retention policy (daily=${KEEP_DAILY:-14}, weekly=${KEEP_WEEKLY:-8}, monthly=${KEEP_MONTHLY:-6})..."
+        restic "${RESTIC_SSH_ARGS[@]}" forget \
+            --tag "$TWO_CITY_TAG" \
+            --keep-daily "${KEEP_DAILY:-14}" \
+            --keep-weekly "${KEEP_WEEKLY:-8}" \
+            --keep-monthly "${KEEP_MONTHLY:-6}" \
+            --prune
+        log "Retention and prune complete."
+        ;;
+
+    status)
+        assert_repo_id_match
+        echo "role=${TWO_CITY_ROLE}"
+        echo "tag=${TWO_CITY_TAG}"
+        echo "repository=${RESTIC_REPOSITORY}"
+        if [[ -f "$STATUS_FILE" ]]; then
+            echo "--- last-verify.json ---"
+            cat "$STATUS_FILE"
+        else
+            echo "last-verify=MISSING"
+        fi
+        ;;
+
+    restore)
+        snap="${1:-}"
+        target="${2:-}"
+        [[ -n "$snap" && -n "$target" ]] || die "Usage: two-city restore <snapshot-id|latest> <empty-target-dir>"
+        [[ ! -L "$target" ]] || die "Target directory must not be a symlink: ${target}"
+        mkdir -p "$target"
+        chmod 700 "$target"
+        if [[ -n "$(ls -A "$target")" ]]; then
+            die "Target directory must be empty: ${target}"
+        fi
+        assert_repo_id_match
+        log "Restoring snapshot '${snap}' into ${target}..."
+        restic "${RESTIC_SSH_ARGS[@]}" restore "$snap" --target "$target"
+        log "Restore complete."
+        ;;
+
+    *)
+        usage
+        ;;
+esac

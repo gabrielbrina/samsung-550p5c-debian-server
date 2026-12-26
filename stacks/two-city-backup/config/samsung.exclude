@@ -1,0 +1,20 @@
+# Restic exclude rules for Samsung 550P5C -> Surface Pro 4
+# Never back up offsite replicas, pCloud staging, caches, media, or transient runtime data.
+/srv/dados/offsite
+/srv/dados/offsite/**
+/srv/dados/backups
+/srv/dados/backups/**
+/srv/dados/two-city-work
+/srv/dados/two-city-work/**
+/srv/offsite
+/srv/two-city-jail
+/var/cache/two-city
+/var/lib/two-city
+/root/.cache/restic
+**/*.tmp
+**/*.lock
+**/*.pid
+**/cache/**
+**/transcodes/**
+**/metadata/library/**
+**/__pycache__/**

@@ -1,0 +1,17 @@
+// Tailscale ACL/grants snippet for two-city cross-backup (merge into your tailnet policy).
+// Allows ONLY TCP port 2222 (dedicated two-city-sftp.socket) between the two hosts.
+// Zero web ports, zero WAN exposure, zero access to other services or subnets.
+{
+  "grants": [
+    {
+      "src": ["tag:samsung-server"],
+      "dst": ["tag:surface-pro4"],
+      "ip": ["tcp:2222"]
+    },
+    {
+      "src": ["tag:surface-pro4"],
+      "dst": ["tag:samsung-server"],
+      "ip": ["tcp:2222"]
+    }
+  ]
+}

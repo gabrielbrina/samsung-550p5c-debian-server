@@ -1,0 +1,8 @@
+# Surface Pro 4 -> Samsung 550P5C essential backup allowlist
+# Copy to /etc/two-city-backup/files (root:root, mode 0600)
+# One absolute path per line. Never list /srv/offsite, caches, temp dirs, or browser profiles with caches.
+
+/etc/fstab
+/etc/two-city-backup/backup.env
+/home/CHANGE_ME_SURFACE_USER/.config
+/home/CHANGE_ME_SURFACE_USER/Documents
