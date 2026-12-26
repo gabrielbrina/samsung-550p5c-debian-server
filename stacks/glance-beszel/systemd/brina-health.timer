@@ -1,0 +1,11 @@
+[Unit]
+Description=Run BRINA health and backup watchdog every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=brina-health.service
+
+[Install]
+WantedBy=timers.target

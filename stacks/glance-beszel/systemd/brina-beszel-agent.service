@@ -1,0 +1,38 @@
+[Unit]
+Description=BRINA Beszel native agent (WebSocket-only)
+After=network-online.target srv-dados.mount brina-ui@hub.service
+Wants=network-online.target
+RequiresMountsFor=/srv/dados
+AssertPathIsMountPoint=/srv/dados
+BindsTo=srv-dados.mount
+
+[Service]
+Type=simple
+User=brina-beszel-agent
+Group=brina-beszel-agent
+EnvironmentFile=/etc/brina-home/agent.env
+LoadCredential=agent.key:/etc/brina-home/agent.key
+LoadCredential=agent.token:/etc/brina-home/agent.token
+ExecStartPre=/usr/local/libexec/brina-home/check-mount.sh /srv/dados ${EXPECTED_HDD_UUID}
+ExecStart=/usr/bin/bash -c 'export KEY="$(cat "${CREDENTIALS_DIRECTORY}/agent.key")"; export TOKEN="$(cat "${CREDENTIALS_DIRECTORY}/agent.token")"; exec /usr/local/libexec/brina-home/beszel-agent'
+Restart=always
+RestartSec=15s
+MemoryMax=96M
+CPUQuota=20%
+Nice=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadOnlyPaths=/srv/dados
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+StateDirectory=brina-beszel-agent
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target
