@@ -1,0 +1,56 @@
+{
+  "version_tag": 1,
+  "notes": "Seed file for ChangeDetection.io (import manually via UI after setting admin password). Manual MAM review only — NEVER auto-upgrade qBittorrent.",
+  "watches": [
+    {
+      "uuid": "00000000-0000-4000-8000-000000000001",
+      "title": "Omarchy quattro/plans/server.md",
+      "url": "https://raw.githubusercontent.com/basecamp/omarchy/quattro/plans/server.md",
+      "tag": "omarchy",
+      "fetch_backend": "html_requests",
+      "time_between_check": {
+        "hours": 12
+      },
+      "include_filters": [],
+      "ignore_text": []
+    },
+    {
+      "uuid": "00000000-0000-4000-8000-000000000002",
+      "title": "Omarchy releases.atom",
+      "url": "https://github.com/basecamp/omarchy/releases.atom",
+      "tag": "omarchy",
+      "fetch_backend": "html_requests",
+      "time_between_check": {
+        "hours": 12
+      },
+      "include_filters": [],
+      "ignore_text": []
+    },
+    {
+      "uuid": "00000000-0000-4000-8000-000000000003",
+      "title": "Debian trixie qbittorrent-nox package (MAM manual review only)",
+      "url": "https://packages.debian.org/trixie/qbittorrent-nox",
+      "tag": "qbittorrent-mam",
+      "fetch_backend": "html_requests",
+      "time_between_check": {
+        "hours": 12
+      },
+      "include_filters": [
+        "h1"
+      ],
+      "ignore_text": []
+    },
+    {
+      "uuid": "00000000-0000-4000-8000-000000000004",
+      "title": "Debian Tracker qbittorrent (fallback: changelog if JS-empty)",
+      "url": "https://tracker.debian.org/pkg/qbittorrent",
+      "tag": "qbittorrent-mam",
+      "fetch_backend": "html_requests",
+      "time_between_check": {
+        "hours": 24
+      },
+      "include_filters": [],
+      "ignore_text": []
+    }
+  ]
+}

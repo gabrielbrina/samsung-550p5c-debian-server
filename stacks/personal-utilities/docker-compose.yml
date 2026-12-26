@@ -1,0 +1,103 @@
+# Personal Utilities stack for Samsung NP550P5C (Debian 13)
+# Total permanent memory ceiling: 640 MiB (384m + 256m)
+# Managed by systemd template: personal-utilities@{changedetection,homebox}.service
+# Do NOT expose ports directly to LAN or use Tailscale Funnel.
+
+x-common-hardening: &common-hardening
+  restart: "no"
+  init: true
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: local
+    options:
+      max-size: "5m"
+      max-file: "3"
+
+services:
+  changedetection:
+    <<: *common-hardening
+    image: ghcr.io/dgtlmoon/changedetection.io:0.71.5@sha256:ec6510a6f983c9e472f88ab063c2b74b50d498b39ca57d0a1dd9c6051222b9be
+    container_name: changedetection
+    user: "${CHANGEDETECTION_UID:-995}:${CHANGEDETECTION_GID:-995}"
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      - TZ=America/Sao_Paulo
+      - FETCH_WORKERS=1
+      - MINIMUM_SECONDS_RECHECK_TIME=3600
+      - ALLOW_FILE_URI=false
+      - DISABLE_VERSION_CHECK=true
+      - BASE_URL=${CHANGEDETECTION_BASE_URL:-http://127.0.0.1:5000}
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    volumes:
+      - type: bind
+        source: ${CHANGEDETECTION_DATA_DIR:-/srv/local/changedetection/datastore}
+        target: /datastore
+        bind:
+          create_host_path: false
+    mem_limit: 384m
+    cpus: 0.50
+    pids_limit: 96
+    networks:
+      - monitor
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/', timeout=5)\""]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  homebox:
+    <<: *common-hardening
+    # Resolve and pin the linux/amd64 digest on deployment:
+    #   docker buildx imagetools inspect ghcr.io/sysadminsmedia/homebox:0.27.1-rootless
+    image: ${HOMEBOX_IMAGE:-ghcr.io/sysadminsmedia/homebox:0.27.1-rootless}
+    container_name: homebox
+    user: "65532:65532"
+    ports:
+      - "127.0.0.1:7745:7745"
+    environment:
+      - TZ=America/Sao_Paulo
+      - HBOX_LOG_LEVEL=info
+      - HBOX_LOG_FORMAT=text
+      - HBOX_WEB_HOST=0.0.0.0
+      - HBOX_WEB_PORT=7745
+      - HBOX_WEB_MAX_UPLOAD_SIZE=${HBOX_WEB_MAX_UPLOAD_SIZE:-5}
+      - HBOX_STORAGE_PREFIX_PATH=/data
+      - HBOX_DATABASE_DRIVER=sqlite3
+      - HBOX_DATABASE_SQLITE_PATH=/data/homebox.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)
+      - HBOX_OPTIONS_ALLOW_ANALYTICS=false
+      - HBOX_OPTIONS_ALLOW_REGISTRATION=${HBOX_OPTIONS_ALLOW_REGISTRATION:-false}
+      - HBOX_AUTH_API_KEY_PEPPER=${HBOX_AUTH_API_KEY_PEPPER:?Set HBOX_AUTH_API_KEY_PEPPER in /etc/default/personal-utilities}
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    volumes:
+      - type: bind
+        source: ${HOMEBOX_DATA_DIR:-/srv/local/homebox/data}
+        target: /data
+        bind:
+          create_host_path: false
+    mem_limit: 256m
+    cpus: 0.50
+    pids_limit: 96
+    networks:
+      - inventory
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:7745/api/v1/status >/dev/null || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+networks:
+  monitor:
+    driver: bridge
+    internal: false
+  inventory:
+    driver: bridge
+    internal: false

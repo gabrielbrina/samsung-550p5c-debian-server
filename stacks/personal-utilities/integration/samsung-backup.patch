@@ -1,0 +1,33 @@
+diff --git a/scripts/backup-to-pcloud.sh b/scripts/backup-to-pcloud.sh
+--- a/scripts/backup-to-pcloud.sh
++++ b/scripts/backup-to-pcloud.sh
+@@ -61,6 +61,10 @@
+ JELLYFIN_ETC_DIR="${JELLYFIN_ETC_DIR:-/etc/jellyfin}"
+ QBT_CONFIG_DIR="${QBT_CONFIG_DIR:-/home/qbittorrent/.config/qBittorrent}"
+ QBT_BT_BACKUP_DIR="${QBT_BT_BACKUP_DIR:-/home/qbittorrent/.local/share/qBittorrent/BT_backup}"
++PERSONAL_UTILITIES_BACKUP="${PERSONAL_UTILITIES_BACKUP:-0}"
++PERSONAL_UTILITIES_HELPER="${PERSONAL_UTILITIES_HELPER:-/opt/personal-utilities/scripts/backup_utilities.py}"
++HOMEBOX_DB_PATH="${HOMEBOX_DB_PATH:-/srv/local/homebox/data/homebox.db}"
++CHANGEDETECTION_DATA_DIR="${CHANGEDETECTION_DATA_DIR:-/srv/local/changedetection/datastore}"
+ 
+ RCLONE_CONFIG="${RCLONE_CONFIG:-/root/.config/rclone/rclone.conf}"
+ RCLONE_REMOTE="${RCLONE_REMOTE:-pcloud-crypt:}"
+@@ -376,6 +380,18 @@
+ [[ -n "$(find "$TEMP_DIR/qbittorrent/BT_backup" -type f \( -name '*.torrent' -o -name '*.fastresume' \) -print -quit)" ]] \
+     || die "Staged qBittorrent BT_backup contains no .torrent or .fastresume files."
+ 
++# 4b. Optional opt-in Personal Utilities staging (Homebox SQLite <=32 MiB + ChangeDetection JSON <=4 MiB)
++# Explicitly excludes homebox/data/blobs/**, WAL/SHM, history*/.br/.png/.gz, and BRINA Sunday editions.
++if [[ "$PERSONAL_UTILITIES_BACKUP" == "1" ]]; then
++    log "Staging Personal Utilities (Homebox DB + ChangeDetection JSON allowlist)"
++    python3 -B "$PERSONAL_UTILITIES_HELPER" \
++        --homebox-db "$HOMEBOX_DB_PATH" \
++        --changedetection-dir "$CHANGEDETECTION_DATA_DIR" \
++        --staging-dir "$TEMP_DIR/personal-utilities" \
++        --deadline-seconds "$SQLITE_DEADLINE_SECONDS" \
++        || die "Personal Utilities backup helper failed."
++fi
++
+ # Reject any symlinks inside the staged tree before hashing/uploading.
+ if find "$TEMP_DIR" -type l -print -quit | grep -q .; then
+     die "Unexpected symlink detected inside staged backup directory. Aborting."

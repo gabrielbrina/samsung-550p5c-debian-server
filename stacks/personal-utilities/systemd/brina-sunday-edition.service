@@ -1,0 +1,42 @@
+[Unit]
+Description=BRINA Sunday Edition generator (EPUB 3 + PDF digest)
+After=srv-dados.mount brinabooks-backup.service samsung-backup.service
+RequiresMountsFor=/srv/dados
+AssertPathIsMountPoint=/srv/dados
+BindsTo=srv-dados.mount
+ConditionPathExists=/opt/personal-utilities/scripts/sunday_edition.py
+
+[Service]
+Type=oneshot
+User=brina-sunday
+Group=brina-sunday
+Environment=EXPECTED_HDD_UUID=4c9f6700-0ed0-4580-8e8d-cb0e5c272ba7
+EnvironmentFile=-/etc/default/brina-sunday-edition
+ExecStart=/usr/bin/python3 -B /opt/personal-utilities/scripts/sunday_edition.py \
+    --catalog-db /run/brinabooks-index/catalog.sqlite3 \
+    --readwise-csv /srv/local/brina-sunday/inbox/readwise.csv \
+    --output-dir /srv/dados/compartilhado/kindle/sunday-edition \
+    --data-mount /srv/dados
+
+# Strict offline sandboxing: zero network needed to build EPUB/PDF
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+ReadOnlyPaths=/srv/local/brina-sunday/inbox
+ReadWritePaths=/srv/dados/compartilhado/kindle/sunday-edition
+BindReadOnlyPaths=/home/brina/.local/share/brinabooks/index:/run/brinabooks-index
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateDevices=yes
+PrivateTmp=yes
+UMask=0027
+
+# Resource governance (0 MB idle)
+MemoryMax=384M
+CPUQuota=75%
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=180s
