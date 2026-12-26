@@ -1,0 +1,80 @@
+"""Unit tests for telegram_api.py (fail-closed authorization & webhook refusal)."""
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+from telegram_api import TelegramAPIError, TelegramClient, authorize_update, split_telegram_text
+
+ALLOWED_ID = 123456789
+
+
+def _valid_update(text: str = "/status", update_id: int = 1) -> dict:
+    return {
+        "update_id": update_id,
+        "message": {
+            "chat": {"id": ALLOWED_ID, "type": "private"},
+            "from": {"id": ALLOWED_ID, "is_bot": False},
+            "text": text,
+        },
+    }
+
+
+class TestTelegramAuth(unittest.TestCase):
+    def test_allows_valid_private_message(self) -> None:
+        msg = authorize_update(_valid_update(" /status "), ALLOWED_ID)
+        self.assertIsNotNone(msg)
+        assert msg is not None
+        self.assertEqual(msg.text, "/status")
+        self.assertEqual(msg.chat_id, ALLOWED_ID)
+        self.assertEqual(msg.from_id, ALLOWED_ID)
+
+    def test_rejects_wrong_chat_or_from_or_bot(self) -> None:
+        u1 = _valid_update()
+        u1["message"]["chat"]["id"] = 999
+        self.assertIsNone(authorize_update(u1, ALLOWED_ID))
+
+        u2 = _valid_update()
+        u2["message"]["from"]["id"] = 999
+        self.assertIsNone(authorize_update(u2, ALLOWED_ID))
+
+        u3 = _valid_update()
+        u3["message"]["from"]["is_bot"] = True
+        self.assertIsNone(authorize_update(u3, ALLOWED_ID))
+
+    def test_rejects_group_edit_callback_forward_and_attachments(self) -> None:
+        group = _valid_update()
+        group["message"]["chat"]["type"] = "group"
+        self.assertIsNone(authorize_update(group, ALLOWED_ID))
+
+        edited = {"update_id": 2, "edited_message": _valid_update()["message"]}
+        self.assertIsNone(authorize_update(edited, ALLOWED_ID))
+
+        callback = {"update_id": 3, "callback_query": {"id": "1", "from": {"id": ALLOWED_ID}}}
+        self.assertIsNone(authorize_update(callback, ALLOWED_ID))
+
+        for forbidden_key in ("forward_origin", "forward_from", "edit_date", "photo", "document", "voice"):
+            upd = _valid_update()
+            upd["message"][forbidden_key] = {"x": 1}
+            self.assertIsNone(authorize_update(upd, ALLOWED_ID), msg=f"should reject {forbidden_key}")
+
+    def test_refuses_polling_when_webhook_exists(self) -> None:
+        client = TelegramClient("dummy-token")
+        with patch.object(client, "get_webhook_info", return_value={"url": "https://example.com/hook"}):
+            with self.assertRaises(TelegramAPIError):
+                client.assert_no_webhook()
+
+        with patch.object(client, "get_webhook_info", return_value={"url": ""}):
+            client.assert_no_webhook()
+
+    def test_split_telegram_text(self) -> None:
+        text = "linha\n" * 100
+        chunks = split_telegram_text(text, limit=120)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 120)
+
+
+if __name__ == "__main__":
+    unittest.main()

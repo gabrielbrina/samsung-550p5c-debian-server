@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-26T00:45:00+00:00",
+  "cpu_c": 51.5,
+  "ssd": {
+    "smart": "PASSED",
+    "temp_c": 37,
+    "total_bytes": 240057409536,
+    "free_bytes": 165000000000
+  },
+  "hdd": {
+    "mounted": true,
+    "uuid_ok": true,
+    "smart": "PASSED",
+    "temp_c": 33,
+    "total_bytes": 1000204886016,
+    "free_bytes": 620000000000
+  },
+  "backup": {
+    "attempt_at": "2026-12-25T05:00:00+00:00",
+    "result": "ok",
+    "run_id": "2026-12-25-050000",
+    "verified_at": "2026-12-25T05:04:12+00:00",
+    "daily_cryptcheck": "ok",
+    "weekly_cryptcheck": "ok",
+    "remote_marker": true
+  },
+  "books": {
+    "snapshot_at": "2026-12-25T04:35:00+00:00"
+  },
+  "torrents": {
+    "download_bps": 1048576,
+    "upload_bps": 262144
+  }
+}
