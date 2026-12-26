@@ -1,0 +1,34 @@
+{
+  "alerts": [
+    "hdd-missing",
+    "pcloud-backup-incomplete"
+  ],
+  "backup": {
+    "brinabooks_latest": null,
+    "brinabooks_ok": false,
+    "pcloud_complete": false,
+    "pcloud_run_id": "2026-12-25-050000",
+    "pcloud_verified": false
+  },
+  "cpu_c": 58.0,
+  "generated_at": "2026-12-26T00:46:00+00:00",
+  "hdd": {
+    "free_bytes": null,
+    "mounted": false,
+    "path": "/srv/dados",
+    "smart": "UNKNOWN",
+    "total_bytes": null,
+    "used_pct": null,
+    "uuid_ok": false
+  },
+  "healthy": false,
+  "schema": 1,
+  "ssd": {
+    "free_bytes": 158000000000,
+    "mounted": true,
+    "path": "/",
+    "smart": "PASSED",
+    "total_bytes": 240057409536,
+    "used_pct": 34.2
+  }
+}

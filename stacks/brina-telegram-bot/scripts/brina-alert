@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# CLI wrapper to trigger independent Telegram alerts via systemd.
+# Install to /usr/local/sbin/brina-alert (chmod 0755).
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+    echo "Usage: brina-alert <event>" >&2
+    exit 2
+fi
+
+event="$1"
+case "$event" in
+    test|backup-failed|backup-stale|backup-ok|hdd-missing|hdd-smart|ssd-smart|disk-full|cpu-hot|health-recovered|watchdog-stale)
+        exec /usr/bin/systemctl start "brina-alert@${event}.service"
+        ;;
+    *)
+        echo "Invalid alert event: ${event}" >&2
+        exit 2
+        ;;
+esac

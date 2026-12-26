@@ -1,0 +1,31 @@
+{
+  "alerts": [],
+  "backup": {
+    "brinabooks_latest": "2026-12-25T04:35:00+00:00",
+    "brinabooks_ok": true,
+    "pcloud_complete": true,
+    "pcloud_run_id": "2026-12-25-050000",
+    "pcloud_verified": true
+  },
+  "cpu_c": 51.5,
+  "generated_at": "2026-12-26T00:45:00+00:00",
+  "hdd": {
+    "free_bytes": 620000000000,
+    "mounted": true,
+    "path": "/srv/dados",
+    "smart": "PASSED",
+    "total_bytes": 1000204886016,
+    "used_pct": 38.0,
+    "uuid_ok": true
+  },
+  "healthy": true,
+  "schema": 1,
+  "ssd": {
+    "free_bytes": 165000000000,
+    "mounted": true,
+    "path": "/",
+    "smart": "PASSED",
+    "total_bytes": 240057409536,
+    "used_pct": 31.3
+  }
+}

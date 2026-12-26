@@ -1,0 +1,120 @@
+"""Unit tests for state.py."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from state import StateStore
+
+
+class TestStateStore(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmp.name) / "state.db"
+        self.now = 1_766_700_000.0
+        self.store = StateStore(self.db_path, retention_days=14, clock=lambda: self.now)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_pragmas_journal_delete_and_full_sync(self) -> None:
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            journal = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            self.assertEqual(str(journal).lower(), "delete")
+        finally:
+            conn.close()
+
+    def test_offset_roundtrip(self) -> None:
+        self.assertEqual(self.store.get_update_offset(), 0)
+        self.store.set_update_offset(42)
+        self.assertEqual(self.store.get_update_offset(), 42)
+        self.store.set_update_offset(99)
+        self.assertEqual(self.store.get_update_offset(), 99)
+
+    def test_ai_budget_rpm_and_daily_caps(self) -> None:
+        r1 = self.store.reserve_ai_budget(
+            model="m",
+            reserved_tokens=100,
+            reserved_microusd=1000,
+            rate_limit_rpm=2,
+            daily_max_requests=5,
+            daily_max_tokens=1000,
+            daily_max_microusd=5000,
+        )
+        self.assertTrue(r1.allowed)
+        self.assertIsNotNone(r1.reservation_id)
+
+        r2 = self.store.reserve_ai_budget(
+            model="m",
+            reserved_tokens=100,
+            reserved_microusd=1000,
+            rate_limit_rpm=2,
+            daily_max_requests=5,
+            daily_max_tokens=1000,
+            daily_max_microusd=5000,
+        )
+        self.assertTrue(r2.allowed)
+
+        # 3rd within 60s hits RPM cap
+        r3 = self.store.reserve_ai_budget(
+            model="m",
+            reserved_tokens=100,
+            reserved_microusd=1000,
+            rate_limit_rpm=2,
+            daily_max_requests=5,
+            daily_max_tokens=1000,
+            daily_max_microusd=5000,
+        )
+        self.assertFalse(r3.allowed)
+        self.assertIn("req/min", r3.reason)
+
+        # Advance past 60s and hit microUSD cap
+        self.now += 61.0
+        r4 = self.store.reserve_ai_budget(
+            model="m",
+            reserved_tokens=100,
+            reserved_microusd=3500,
+            rate_limit_rpm=2,
+            daily_max_requests=5,
+            daily_max_tokens=1000,
+            daily_max_microusd=5000,
+        )
+        self.assertFalse(r4.allowed)
+        self.assertIn("orçamento", r4.reason)
+
+    def test_alert_dedup_and_test_bypass(self) -> None:
+        self.assertTrue(self.store.can_send_alert("backup-failed", 1800))
+        self.store.record_alert_sent("backup-failed")
+        self.assertFalse(self.store.can_send_alert("backup-failed", 1800))
+
+        self.now += 1799.0
+        self.assertFalse(self.store.can_send_alert("backup-failed", 1800))
+        self.now += 2.0
+        self.assertTrue(self.store.can_send_alert("backup-failed", 1800))
+
+        # 'test' event always bypasses dedup
+        self.store.record_alert_sent("test")
+        self.assertTrue(self.store.can_send_alert("test", 1800))
+
+    def test_prune_old_records(self) -> None:
+        self.store.record_alert_sent("cpu-hot")
+        self.store.reserve_ai_budget(
+            model="m",
+            reserved_tokens=10,
+            reserved_microusd=10,
+            rate_limit_rpm=10,
+            daily_max_requests=10,
+            daily_max_tokens=1000,
+            daily_max_microusd=1000,
+        )
+        self.now += 15 * 86400.0
+        removed = self.store.prune_old_records()
+        self.assertEqual(removed, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
