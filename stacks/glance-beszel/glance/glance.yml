@@ -1,0 +1,12 @@
+server:
+  port: 8080
+  assets-path: /app/assets
+
+theme:
+  background-color: 220 16 12
+  primary-color: 204 82 62
+  positive-color: 142 64 52
+  negative-color: 0 72 60
+
+pages:
+  - $include: home.yml

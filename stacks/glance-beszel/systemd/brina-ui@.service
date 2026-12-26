@@ -1,0 +1,21 @@
+[Unit]
+Description=BRINA Home UI service (%i)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/brina-home/glance-beszel
+EnvironmentFile=/etc/brina-home/compose.env
+ExecStartPre=/usr/bin/docker compose --env-file /etc/brina-home/compose.env config --quiet
+ExecStart=/usr/bin/docker compose --env-file /etc/brina-home/compose.env up --no-build --remove-orphans --abort-on-container-exit %i
+ExecStop=/usr/bin/docker compose --env-file /etc/brina-home/compose.env stop %i
+Restart=always
+RestartSec=15s
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

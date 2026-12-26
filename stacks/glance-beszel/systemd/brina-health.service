@@ -1,0 +1,29 @@
+[Unit]
+Description=BRINA health and backup watchdog snapshot generator
+After=local-fs.target srv-dados.mount
+RequiresMountsFor=/srv/dados
+AssertPathIsMountPoint=/srv/dados
+BindsTo=srv-dados.mount
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+EnvironmentFile=-/etc/brina-home/health.env
+ExecStartPre=/usr/local/libexec/brina-home/check-mount.sh /srv/dados ${EXPECTED_HDD_UUID}
+ExecStart=/usr/bin/python3 -B /usr/local/libexec/brina-home/health.py --output /run/brina-health/public/status.json --cache /var/lib/brina-health/smart-cache.json
+MemoryMax=96M
+CPUQuota=25%
+Nice=15
+IOSchedulingClass=idle
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=true
+ProtectHome=read-only
+PrivateTmp=true
+StateDirectory=brina-health
+StateDirectoryMode=0700
+RuntimeDirectory=brina-health/public
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=90s

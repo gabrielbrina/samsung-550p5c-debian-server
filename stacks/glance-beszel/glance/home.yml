@@ -1,0 +1,61 @@
+- name: BRINA Home
+  columns:
+    - size: small
+      widgets:
+        - type: html
+          title: Saúde do Servidor
+          source: |
+            <div id="brina-health-card" class="size-h5">
+              <p id="brina-health-state">Carregando status…</p>
+              <ul id="brina-health-details" style="margin:0.5rem 0 0;padding-left:1.1rem;"></ul>
+              <p id="brina-health-meta" class="color-subdue size-h6" style="margin-top:0.5rem;"></p>
+            </div>
+            <script src="/assets/health.js" defer></script>
+
+        - type: bookmarks
+          title: Saúde
+          groups:
+            - title: Monitoramento
+              links:
+                - title: Beszel Hub
+                  url: https://${TS_FQDN}:8490
+                  description: Métricas do host samsung-server (Tailscale HTTPS)
+
+    - size: full
+      widgets:
+        - type: bookmarks
+          title: Biblioteca
+          groups:
+            - title: Leitura e Mídia
+              links:
+                - title: BrinaBooks
+                  url: https://${TS_FQDN}:8787
+                - title: BookOrbit
+                  url: https://${TS_FQDN}:8788
+                - title: Jellyfin
+                  url: https://${TS_FQDN}:8096
+
+        - type: bookmarks
+          title: Infraestrutura
+          groups:
+            - title: Serviços
+              links:
+                - title: qBittorrent
+                  url: https://${TS_FQDN}:8080
+                - title: Samsung Server
+                  url: https://${TS_FQDN}:443
+                - title: Surface Pro 4
+                  url: https://surface-pro-4.example.ts.net
+
+        # Futuro (descomentar quando os serviços da Fase 4 / Audiobookshelf subirem):
+        # - type: bookmarks
+        #   title: Futuro
+        #   groups:
+        #     - title: Planejados
+        #       links:
+        #         - title: ChangeDetection.io
+        #           url: https://${TS_FQDN}:8450
+        #         - title: Homebox
+        #           url: https://${TS_FQDN}:8451
+        #         - title: Audiobookshelf
+        #           url: https://${TS_FQDN}:8478

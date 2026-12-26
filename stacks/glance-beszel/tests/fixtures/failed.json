@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-25T21:00:00+00:00",
+  "cpu_c": 92.5,
+  "ssd": {
+    "path": "/",
+    "mounted": true,
+    "total_bytes": 240000000000,
+    "free_bytes": 8000000000,
+    "used_pct": 96.7,
+    "smart": "PASSED"
+  },
+  "hdd": {
+    "path": "/srv/dados",
+    "mounted": true,
+    "uuid_ok": false,
+    "total_bytes": 1000000000000,
+    "free_bytes": 600000000000,
+    "used_pct": 40.0,
+    "smart": "PASSED"
+  },
+  "backup": {
+    "brinabooks_ok": true,
+    "brinabooks_latest": "2026-12-25-043501",
+    "pcloud_run_id": "2026-12-25-050002",
+    "pcloud_verified": true,
+    "pcloud_complete": false
+  }
+}

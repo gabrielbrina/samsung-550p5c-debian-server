@@ -1,0 +1,87 @@
+name: brina-home
+
+services:
+  glance:
+    image: glanceapp/glance:v0.8.9@sha256:489d6d6827c786891d68228926c162f9f417bfb12f3f52102ff909d026bad77c
+    container_name: brina-glance
+    platform: linux/amd64
+    restart: "no"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 128m
+    cpus: "0.35"
+    pids_limit: 64
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    environment:
+      TZ: ${TZ:-America/Sao_Paulo}
+      TS_FQDN: ${TS_FQDN:?TS_FQDN must be set}
+    ports:
+      - "127.0.0.1:${GLANCE_BIND_PORT:-8181}:8080"
+    volumes:
+      - type: bind
+        source: ./glance
+        target: /app/config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HEALTH_PUBLIC_DIR:-/run/brina-health/public}
+        target: /app/assets
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - glance_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  hub:
+    image: henrygd/beszel:0.21.2@sha256:d436e1a3fd53cb781df5e06aed6647242ce3fb57b95665cd1ee6923ca45c58a2
+    container_name: brina-beszel-hub
+    platform: linux/amd64
+    restart: "no"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    cpus: "0.75"
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    environment:
+      TZ: ${TZ:-America/Sao_Paulo}
+      APP_URL: "https://${TS_FQDN:?TS_FQDN must be set}:8490"
+      DISABLE_SSH: "true"
+      CONTAINER_DETAILS: "false"
+      CHECK_UPDATES: "false"
+    ports:
+      - "127.0.0.1:${BESZEL_BIND_PORT:-8090}:8090"
+    volumes:
+      - type: bind
+        source: ${BESZEL_DATA_DIR:-/var/lib/brina-beszel}
+        target: /beszel_data
+        read_only: false
+        bind:
+          create_host_path: false
+    networks:
+      - beszel_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  glance_net:
+    driver: bridge
+  beszel_net:
+    driver: bridge
