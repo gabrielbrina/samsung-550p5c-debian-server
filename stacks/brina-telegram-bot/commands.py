@@ -33,7 +33,7 @@ LOCAL_PROBES: dict[str, tuple[str, int, str]] = {
 }
 
 HELP_TEXT = (
-    "Comandos disponíveis (somente leitura):\n"
+    "Comandos disponíveis:\n"
     "/status — serviços essenciais e endpoints locais\n"
     "/disco — SSD, HDD (/srv/dados) e espaço livre\n"
     "/backup — último backup pCloud, .verified e cryptcheck\n"
@@ -41,7 +41,10 @@ HELP_TEXT = (
     "/livros — BrinaBooks, BookOrbit e snapshot diário\n"
     "/torrents — qBittorrent e taxas (via watchdog)\n"
     "/go <texto> — perguntar ao OpenCode Go (quando ativado)\n"
-    "/help — esta ajuda"
+    "/help — esta ajuda\n"
+    "Links:\n"
+    "• Gofile ou Google Drive → /srv/dados/midia/filmes (adicione 'série' para /srv/dados/midia/series)\n"
+    "• X / Twitter (x.com, twitter.com, fxtwitter.com, vxtwitter.com) → /srv/dados/compartilhado/telegram/x"
 )
 
 

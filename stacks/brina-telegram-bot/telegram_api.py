@@ -5,12 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import http.client
 import json
+from pathlib import Path
+import secrets
 import ssl
 from typing import Any
 
 TELEGRAM_HOST = "api.telegram.org"
 MAX_RESPONSE_BYTES = 1_048_576
 MAX_MESSAGE_LENGTH = 4000
+MAX_VIDEO_UPLOAD_BYTES = 45 * 1024 * 1024
 
 _FORBIDDEN_MESSAGE_KEYS = frozenset(
     {
@@ -199,3 +202,71 @@ class TelegramClient:
                     "disable_web_page_preview": True,
                 },
             )
+
+    def send_video(self, chat_id: int, video_path: Path, caption: str = "", *, timeout: int = 120) -> None:
+        """Upload a local MP4 file (<= 45 MiB) via Telegram sendVideo using stdlib only."""
+        size = video_path.stat().st_size
+        if size <= 0 or size > MAX_VIDEO_UPLOAD_BYTES:
+            raise TelegramAPIError(f"Video size {size} out of upload bounds")
+        video_bytes = video_path.read_bytes()
+        safe_name = video_path.name.replace('"', "_").replace("\r", "").replace("\n", "")
+        boundary = f"----BrinaBot{secrets.token_hex(12)}"
+
+        parts: list[bytes] = []
+
+        def _add_field(name: str, value: str) -> None:
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n".encode("utf-8")
+            )
+
+        _add_field("chat_id", str(int(chat_id)))
+        _add_field("supports_streaming", "true")
+        if caption:
+            _add_field("caption", caption[:1000])
+
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="video"; filename="{safe_name}"\r\n'
+            f"Content-Type: video/mp4\r\n\r\n".encode("utf-8")
+        )
+        parts.append(video_bytes)
+        parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(parts)
+
+        path = f"/bot{self._token}/sendVideo"
+        conn = http.client.HTTPSConnection(
+            TELEGRAM_HOST,
+            443,
+            timeout=timeout,
+            context=self._ssl_ctx,
+        )
+        try:
+            conn.request(
+                "POST",
+                path,
+                body=body,
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "Accept": "application/json",
+                },
+            )
+            resp = conn.getresponse()
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise TelegramAPIError("Telegram response too large for sendVideo")
+        except (OSError, http.client.HTTPException) as exc:
+            raise TelegramAPIError(f"Telegram transport error on sendVideo: {type(exc).__name__}") from None
+        finally:
+            conn.close()
+
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise TelegramAPIError("Invalid JSON from Telegram on sendVideo") from exc
+
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            code = data.get("error_code") if isinstance(data, dict) else resp.status
+            desc = data.get("description", "unknown error") if isinstance(data, dict) else "non-object response"
+            raise TelegramAPIError(f"Telegram API error on sendVideo (code={code}): {desc}")

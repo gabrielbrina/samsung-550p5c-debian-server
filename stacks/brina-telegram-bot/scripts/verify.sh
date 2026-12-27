@@ -12,6 +12,7 @@ python3 -m py_compile \
     "${STACK_DIR}/state.py" \
     "${STACK_DIR}/telegram_api.py" \
     "${STACK_DIR}/opencode_go.py" \
+    "${STACK_DIR}/downloads.py" \
     "${STACK_DIR}/commands.py" \
     "${STACK_DIR}/send_alert.py" \
     "${STACK_DIR}/bot.py" \

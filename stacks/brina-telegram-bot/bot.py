@@ -10,6 +10,7 @@ import time
 
 from commands import CommandHandler
 from config import Config, ConfigError
+from downloads import DownloadInbox
 from opencode_go import OpenCodeGoClient
 from state import StateStore
 from telegram_api import TelegramAPIError, TelegramClient, authorize_update
@@ -33,6 +34,7 @@ def run_bot(config: Config) -> int:
 
     opencode = OpenCodeGoClient(config, state) if config.opencode_enabled else None
     handler = CommandHandler(config, opencode)
+    inbox = DownloadInbox()
 
     offset = state.get_update_offset()
     backoff = 2
@@ -74,7 +76,17 @@ def run_bot(config: Config) -> int:
                 continue
 
             try:
-                reply = handler.handle(msg.text)
+                def _notify(text: str, chat_id: int = msg.chat_id) -> None:
+                    try:
+                        telegram.send_message(chat_id, text)
+                    except TelegramAPIError as exc:
+                        logging.warning("Failed to send download notification: %s", exc)
+
+                def _send_video(video_path, caption: str, chat_id: int = msg.chat_id) -> None:
+                    telegram.send_video(chat_id, video_path, caption)
+
+                download_reply = inbox.try_enqueue(msg.text, _notify, send_video=_send_video)
+                reply = download_reply if download_reply is not None else handler.handle(msg.text)
                 telegram.send_message(msg.chat_id, reply)
             except TelegramAPIError as exc:
                 logging.warning("Failed to send reply: %s", exc)
