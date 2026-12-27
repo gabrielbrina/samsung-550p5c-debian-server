@@ -297,10 +297,30 @@ class TelegramClient:
             payload["text"] = text[:200]
         self._call("answerCallbackQuery", payload)
 
-    def set_my_commands(self, commands: list[dict[str, str]]) -> bool:
+    def set_my_commands(
+        self,
+        commands: list[dict[str, str]],
+        *,
+        scope: dict[str, Any] | None = None,
+    ) -> bool:
         """Register the bot's native Telegram '/' command menu."""
-        result = self._call("setMyCommands", {"commands": commands})
+        payload: dict[str, Any] = {"commands": commands}
+        if scope is not None:
+            payload["scope"] = scope
+        result = self._call("setMyCommands", payload)
         return bool(result)
+
+    def remove_keyboard(
+        self,
+        chat_id: int,
+        text: str = "Teclado antigo removido.",
+    ) -> int | None:
+        """Send a message with ReplyKeyboardRemove to clear any stale ReplyKeyboardMarkup."""
+        return self.send_message(
+            chat_id,
+            text,
+            reply_markup={"remove_keyboard": True},
+        )
 
     def _send_multipart_file(
         self,

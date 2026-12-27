@@ -420,6 +420,28 @@ class TestCommands(unittest.TestCase):
         self.assertIn("/nota", HELP_TEXT)
         self.assertIn("/salvar", HELP_TEXT)
         self.assertIn("/gasto", HELP_TEXT)
+        self.assertIn("/deszipar", HELP_TEXT)
+        self.assertIn("/limpar", HELP_TEXT)
+
+    def test_start_and_limpar_remove_keyboard(self) -> None:
+        h = self._handler(FIXTURES / "watchdog-ok.json")
+        start_txt, start_kb = h.handle_with_markup("/start")
+        self.assertIn("/deszipar", start_txt)
+        self.assertEqual(start_kb, {"remove_keyboard": True})
+
+        limpar_txt, limpar_kb = h.handle_with_markup("/limpar")
+        self.assertIn("removido", limpar_txt.lower())
+        self.assertEqual(limpar_kb, {"remove_keyboard": True})
+
+        help_txt, help_kb = h.handle_with_markup("/help")
+        self.assertEqual(help_txt, HELP_TEXT)
+        self.assertIsNotNone(help_kb)
+        assert help_kb is not None
+        self.assertIn("inline_keyboard", help_kb)
+
+        deszip_txt, deszip_kb = h.handle_with_markup("/deszipar")
+        self.assertIn("Uso: /deszipar", deszip_txt)
+        self.assertIsNone(deszip_kb)
 
     def test_bot_commands_menu_valid(self) -> None:
         expected = [
@@ -430,6 +452,7 @@ class TestCommands(unittest.TestCase):
             "backup",
             "fila",
             "curso",
+            "deszipar",
             "cinema",
             "rota",
             "livros",

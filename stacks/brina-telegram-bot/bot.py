@@ -64,6 +64,14 @@ def _handle_curso_command(text: str, inbox: DownloadInbox) -> tuple[str, dict | 
     )
 
 
+def _handle_deszipar_command(text: str, inbox: DownloadInbox) -> tuple[str, dict | None]:
+    parts = text.strip().split(maxsplit=1)
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if not arg:
+        return ("Uso: /deszipar <NomeDoCurso>", None)
+    return inbox.enqueue_unzip(arg)
+
+
 def _handle_callback(
     cb_data: str,
     chat_id: int,
@@ -137,6 +145,7 @@ def run_bot(config: Config) -> int:
 
     try:
         telegram.set_my_commands(BOT_COMMANDS)
+        telegram.set_my_commands(BOT_COMMANDS, scope={"type": "all_private_chats"})
     except TelegramAPIError as exc:
         logging.warning("Failed to register Telegram bot commands: %s", exc)
 
@@ -214,8 +223,12 @@ def run_bot(config: Config) -> int:
                 try:
                     if msg.text.startswith("/"):
                         first_tok = msg.text.strip().split(maxsplit=1)[0].split("@", 1)[0].lower()
-                        if first_tok == "/curso":
-                            reply, markup = _handle_curso_command(msg.text, inbox)
+                        if first_tok in ("/curso", "/deszipar"):
+                            reply, markup = (
+                                _handle_curso_command(msg.text, inbox)
+                                if first_tok == "/curso"
+                                else _handle_deszipar_command(msg.text, inbox)
+                            )
                             sent_id = telegram.send_message(msg.chat_id, reply, reply_markup=markup)
                             if sent_id is not None and markup is not None:
                                 active = [

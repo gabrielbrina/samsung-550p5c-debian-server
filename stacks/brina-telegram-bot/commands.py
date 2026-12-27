@@ -90,6 +90,8 @@ HELP_TEXT = (
     "/salvar <URL> [domingo] — salvar link no Readeck (tag domingo opcional)\n"
     "/gasto <valor> <descrição> — registrar gasto no ezBookkeeping (com confirmação)\n"
     "/curso <nome> [links...] — define pasta ou baixa lista de links t.me/c/... em /srv/dados/midia/cursos/<nome>\n"
+    "/deszipar <nome> — extrai .zip/.zip.001/.7z/.rar em /srv/dados/midia/cursos/<nome>/extraido\n"
+    "/limpar — remove teclado antigo fixo do chat\n"
     "/go <texto> — perguntar ao OpenCode Go (quando ativado)\n"
     "/help — esta ajuda\n"
     "Links:\n"
@@ -108,6 +110,7 @@ BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "backup", "description": "Status do backup pCloud e BrinaBooks"},
     {"command": "fila", "description": "Downloads ativos e recentes"},
     {"command": "curso", "description": "Baixar links t.me/c/... em pasta de curso"},
+    {"command": "deszipar", "description": "Extrair arquivos .zip/.7z/.rar de um curso"},
     {"command": "cinema", "description": "Roleta BRINAFLIX (3 filmes)"},
     {"command": "rota", "description": "Diagnóstico Tailscale (Direct vs DERP)"},
     {"command": "livros", "description": "BrinaBooks, BookOrbit e snapshot diário"},
@@ -897,8 +900,14 @@ class CommandHandler:
         raw_cmd = parts[0].split("@", 1)[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
 
-        if raw_cmd in ("/start", "/help"):
+        if raw_cmd == "/start":
+            return (HELP_TEXT, {"remove_keyboard": True})
+        if raw_cmd == "/help":
             return (HELP_TEXT, build_panel_keyboard())
+        if raw_cmd == "/limpar":
+            return ("🧹 Teclado antigo removido. Use /painel ou /help.", {"remove_keyboard": True})
+        if raw_cmd == "/deszipar":
+            return ("Uso: /deszipar <NomeDoCurso>", None)
         if raw_cmd == "/painel":
             return self.cmd_painel()
         if raw_cmd == "/hoje":

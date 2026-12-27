@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -31,7 +32,13 @@ DEFAULT_GDOWN_BIN = Path("/opt/samsung-homelab-bot/.venv/bin/gdown")
 DEFAULT_YTDLP_BIN = Path("/usr/local/bin/yt-dlp")
 DEFAULT_TDL_BIN = Path("/usr/local/bin/tdl")
 DEFAULT_TDL_STORAGE_PATH = Path("/var/lib/brina-telegram-bot/tdl")
+DEFAULT_7Z_BIN = Path("/usr/bin/7z")
 CURSOS_SUBDIR = "midia/cursos"
+MIN_FREE_BYTES_AFTER_EXTRACT = 20 * 1024 * 1024 * 1024  # 20 GiB
+ARCHIVE_SINGLE_EXTS = frozenset({".zip", ".7z", ".rar"})
+ARCHIVE_SPLIT_EXTS = (".zip.001", ".7z.001")
+ARCHIVE_EXTRACT_TIMEOUT_SECONDS = 3600
+ARCHIVE_LIST_TIMEOUT_SECONDS = 120
 TDL_DOWNLOAD_TIMEOUT_SECONDS = 3600
 TDL_TOPIC_EXPORT_TIMEOUT_SECONDS = 300
 TDL_TOPIC_DOWNLOAD_TIMEOUT_SECONDS = 6 * 3600
@@ -1224,6 +1231,248 @@ def download_telegram_via_tdl(
     return _collect_changed_files(dest, before)
 
 
+def find_course_archives(course_dir: Path) -> list[Path]:
+    """Find extractable archive entrypoints (.zip, .zip.001, .7z, .7z.001, .rar) in course_dir."""
+    if not course_dir.is_dir():
+        return []
+    found: list[Path] = []
+    try:
+        entries = sorted(course_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return []
+    for entry in entries:
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_file():
+            continue
+        lower_name = entry.name.lower()
+        if any(lower_name.endswith(ext) for ext in ARCHIVE_SPLIT_EXTS):
+            found.append(entry)
+        elif entry.suffix.lower() in ARCHIVE_SINGLE_EXTS:
+            found.append(entry)
+    return found
+
+
+def validate_archive_entry_path(entry_path: str) -> bool:
+    """Return False for any absolute path, drive path, NUL, or '..' traversal component."""
+    if not entry_path or "\x00" in entry_path:
+        return False
+    stripped = entry_path.strip()
+    if not stripped:
+        return False
+    if stripped.startswith("/") or stripped.startswith("\\"):
+        return False
+    if re.match(r"^[A-Za-z]:", stripped):
+        return False
+    parts = re.split(r"[/\\]+", stripped)
+    if any(part == ".." for part in parts):
+        return False
+    return True
+
+
+def parse_7z_slt_output(stdout: str) -> tuple[int, list[str]]:
+    """Parse `7z l -slt` output into (total_uncompressed_bytes, entry_paths)."""
+    in_entries = False
+    total_bytes = 0
+    paths: list[str] = []
+    cur_path: str | None = None
+    cur_size = 0
+
+    def _flush() -> None:
+        nonlocal total_bytes, cur_path, cur_size
+        if cur_path is not None:
+            paths.append(cur_path)
+            total_bytes += cur_size
+        cur_path = None
+        cur_size = 0
+
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not in_entries:
+            if line == "----------":
+                in_entries = True
+            continue
+        if not line:
+            _flush()
+            continue
+        if line.startswith("Path = "):
+            cur_path = line[len("Path = ") :]
+        elif line.startswith("Size = "):
+            size_str = line[len("Size = ") :].strip()
+            if size_str.isascii() and size_str.isdigit():
+                cur_size = int(size_str)
+    _flush()
+    return (total_bytes, paths)
+
+
+def inspect_archive_7z(
+    archive: Path,
+    *,
+    sevenz_bin: Path = DEFAULT_7Z_BIN,
+    timeout: int = ARCHIVE_LIST_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+    on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
+) -> int:
+    """Run `7z l -slt` (shell=False), reject traversal/absolute paths, return total bytes."""
+    if not sevenz_bin.is_file():
+        raise DownloadError(f"Utilitário 7z não encontrado em {sevenz_bin}.")
+    if not archive.is_file():
+        raise DownloadError(f"Arquivo não encontrado: {archive.name}")
+
+    argv = [str(sevenz_bin), "l", "-slt", "--", str(archive)]
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "/tmp",
+        "LANG": "C.UTF-8",
+    }
+    rc, stdout, stderr = _run_cancellable_subprocess(
+        argv,
+        env=env,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_proc=on_proc,
+    )
+    if rc != 0:
+        tail = (stderr or stdout).strip()[-800:]
+        raise DownloadError(f"Falha ao inspecionar {archive.name}: {tail or f'código {rc}'}")
+
+    total_bytes, paths = parse_7z_slt_output(stdout)
+    for entry_path in paths:
+        if not validate_archive_entry_path(entry_path):
+            raise DownloadError(
+                f"Arquivo {archive.name} rejeitado por caminho inseguro: {entry_path[:120]}"
+            )
+    return total_bytes
+
+
+def extract_archive_7z(
+    archive: Path,
+    dest: Path,
+    *,
+    data_mount: Path = DATA_MOUNT,
+    sevenz_bin: Path = DEFAULT_7Z_BIN,
+    min_free_bytes: int = MIN_FREE_BYTES_AFTER_EXTRACT,
+    disk_usage: Callable[[str], object] = shutil.disk_usage,
+    timeout: int = ARCHIVE_EXTRACT_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+    on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
+) -> int:
+    """Inspect, enforce free-space guard, and extract archive safely with `7z x`."""
+    total_bytes = inspect_archive_7z(
+        archive,
+        sevenz_bin=sevenz_bin,
+        cancel_event=cancel_event,
+        on_proc=on_proc,
+    )
+    usage = disk_usage(str(data_mount))
+    free_bytes = int(usage.free)
+    if free_bytes - total_bytes < min_free_bytes:
+        raise DownloadError(
+            f"Espaço livre insuficiente em {data_mount}: {_format_size(free_bytes)} livres; "
+            f"extração precisa de {_format_size(total_bytes)} + {_format_size(min_free_bytes)} de margem."
+        )
+
+    _make_dir(dest)
+    argv = [str(sevenz_bin), "x", "-y", f"-o{dest}", "--", str(archive)]
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "/tmp",
+        "LANG": "C.UTF-8",
+    }
+    rc, stdout, stderr = _run_cancellable_subprocess(
+        argv,
+        env=env,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_proc=on_proc,
+    )
+    if rc != 0:
+        tail = (stderr or stdout).strip()[-800:]
+        raise DownloadError(f"Falha ao extrair {archive.name}: {tail or f'código {rc}'}")
+
+    file_count = 0
+    for root, dirs, files in os.walk(dest):
+        _set_media_permissions(Path(root))
+        for d in dirs:
+            _set_media_permissions(Path(root) / d)
+        for f in files:
+            _set_media_permissions(Path(root) / f)
+            file_count += 1
+    return file_count
+
+
+def extract_course_archives(
+    course_name: str,
+    *,
+    data_mount: Path = DATA_MOUNT,
+    sevenz_bin: Path = DEFAULT_7Z_BIN,
+    min_free_bytes: int = MIN_FREE_BYTES_AFTER_EXTRACT,
+    ismount: Callable[[str], bool] = os.path.ismount,
+    disk_usage: Callable[[str], object] = shutil.disk_usage,
+    timeout: int = ARCHIVE_EXTRACT_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+    on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
+) -> tuple[str, Path, int, int]:
+    """Inspect all archives in a course folder and extract them into extraido/."""
+    safe_name = sanitize_course_name(course_name, fallback="")
+    if not safe_name:
+        raise DownloadError("Nome de curso inválido.")
+    if not ismount(str(data_mount)):
+        raise DownloadError(f"{data_mount} não está montado.")
+    course_dir = resolve_course_destination(safe_name, data_mount=data_mount)
+    if not course_dir.is_dir():
+        raise DownloadError(f"Pasta de curso não encontrada: {course_dir}")
+
+    archives = find_course_archives(course_dir)
+    if not archives:
+        raise DownloadError(f"Nenhum arquivo compactado encontrado em {course_dir}.")
+
+    total_needed = 0
+    for arch in archives:
+        total_needed += inspect_archive_7z(
+            arch,
+            sevenz_bin=sevenz_bin,
+            cancel_event=cancel_event,
+            on_proc=on_proc,
+        )
+
+    usage = disk_usage(str(data_mount))
+    free_bytes = int(usage.free)
+    if free_bytes - total_needed < min_free_bytes:
+        raise DownloadError(
+            f"Espaço livre insuficiente em {data_mount}: {_format_size(free_bytes)} livres; "
+            f"extração precisa de {_format_size(total_needed)} + {_format_size(min_free_bytes)} de margem."
+        )
+
+    dest = course_dir / "extraido"
+    _make_dir(dest)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "/tmp",
+        "LANG": "C.UTF-8",
+    }
+    for arch in archives:
+        argv = [str(sevenz_bin), "x", "-y", f"-o{dest}", "--", str(arch)]
+        rc, stdout, stderr = _run_cancellable_subprocess(
+            argv,
+            env=env,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            on_proc=on_proc,
+        )
+        if rc != 0:
+            tail = (stderr or stdout).strip()[-800:]
+            raise DownloadError(f"Falha ao extrair {arch.name}: {tail or f'código {rc}'}")
+
+    file_count = 0
+    for root, dirs, files in os.walk(dest):
+        _set_media_permissions(Path(root))
+        for d in dirs:
+            _set_media_permissions(Path(root) / d)
+        for f in files:
+            _set_media_permissions(Path(root) / f)
+            file_count += 1
+    return (safe_name, dest, file_count, len(archives))
+
+
 class DownloadInbox:
     """Bounded SQLite download queue drained by 1 fixed background worker thread."""
 
@@ -1236,6 +1485,8 @@ class DownloadInbox:
         ytdlp_bin: Path = DEFAULT_YTDLP_BIN,
         tdl_bin: Path = DEFAULT_TDL_BIN,
         tdl_storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
+        sevenz_bin: Path = DEFAULT_7Z_BIN,
+        disk_usage: Callable[[str], object] = shutil.disk_usage,
         ismount: Callable[[str], bool] = os.path.ismount,
         max_queued: int = MAX_QUEUED_JOBS,
         notify: Callable[[str, dict | None], int | None] | None = None,
@@ -1250,6 +1501,8 @@ class DownloadInbox:
         self._ytdlp_bin = ytdlp_bin
         self._tdl_bin = tdl_bin
         self._tdl_storage_path = tdl_storage_path
+        self._sevenz_bin = sevenz_bin
+        self._disk_usage = disk_usage
         self._ismount = ismount
         self._max_queued = max_queued
         self._notify = notify
@@ -1422,6 +1675,50 @@ class DownloadInbox:
     def _set_active_proc(self, proc: subprocess.Popen[str] | None) -> None:
         with self._lock:
             self._active_proc = proc
+
+    def enqueue_unzip(self, course_name: str) -> tuple[str, dict | None]:
+        """Validate a course folder and enqueue safe 7z extraction into extraido/."""
+        safe_name = sanitize_course_name(course_name, fallback="")
+        if not safe_name:
+            return ("Uso: /deszipar <NomeDoCurso>", None)
+
+        if not self._ismount(str(self._data_mount)):
+            return (f"🔴 {self._data_mount} não está montado! Extração não iniciada.", None)
+
+        course_dir = resolve_course_destination(safe_name, data_mount=self._data_mount)
+        if not course_dir.is_dir():
+            return (f"⚠️ Pasta de curso não encontrada: {course_dir}", None)
+
+        archives = find_course_archives(course_dir)
+        if not archives:
+            return (
+                f"⚠️ Nenhum arquivo compactado encontrado em {course_dir}.\n"
+                "Formatos suportados: .zip, .zip.001, .7z, .7z.001, .rar",
+                None,
+            )
+
+        if self._state is None:
+            return ("⚠️ Fila de downloads não inicializada.", None)
+
+        dest = course_dir / "extraido"
+        job_id = self._state.enqueue_download_job(
+            "unzip",
+            safe_name,
+            str(dest),
+            max_queued=self._max_queued,
+        )
+        if job_id is None:
+            return (f"⚠️ Fila cheia (máximo {self._max_queued} tarefas). Use /fila para gerenciar.", None)
+
+        self._wakeup.set()
+        cp_url = build_copyparty_url(dest, data_mount=self._data_mount)
+        cp_line = f"\nDestino (Tailscale): {cp_url.rstrip('/')}/" if cp_url else ""
+        return (
+            f"📦 Extração na fila (#{job_id}): {len(archives)} arquivo(s) em {safe_name}\n"
+            f"Destino: {dest}{cp_line}\n"
+            "Os arquivos originais serão preservados. Use /fila para acompanhar.",
+            self.cancel_markup(job_id),
+        )
 
     def _worker_loop(self) -> None:
         while not self._stop.is_set():
@@ -1617,6 +1914,32 @@ class DownloadInbox:
                     + extra
                     + f"\nSalvo em {dest}"
                     + cp_line,
+                    active=False,
+                )
+            elif kind == "unzip":
+                safe_name, extract_dest, file_count, archive_count = extract_course_archives(
+                    target,
+                    data_mount=self._data_mount,
+                    sevenz_bin=self._sevenz_bin,
+                    ismount=self._ismount,
+                    disk_usage=self._disk_usage,
+                    cancel_event=cancel_event,
+                    on_proc=self._set_active_proc,
+                )
+                cp_url = build_copyparty_url(extract_dest, data_mount=self._data_mount)
+                cp_display = f"{cp_url.rstrip('/')}/" if cp_url else None
+                cp_line = f"\nAcesso (Tailscale): {cp_display}" if cp_display else ""
+                self._state.update_download_job(
+                    job_id,
+                    status="done",
+                    result=f"{file_count} arquivo(s) extraído(s)",
+                )
+                _report(
+                    f"✅ #{job_id} Extração concluída ({safe_name})!\n"
+                    f"• Arquivos compactados processados: {archive_count}\n"
+                    f"• Arquivos em extraido/: {file_count}\n"
+                    f"• Originais preservados em {extract_dest.parent}\n"
+                    f"Pasta: {extract_dest}{cp_line}",
                     active=False,
                 )
             else:

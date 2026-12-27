@@ -150,8 +150,28 @@ class TestTelegramAuth(unittest.TestCase):
             self.assertTrue(client.set_my_commands(cmds))
             mock_call.assert_called_once_with("setMyCommands", {"commands": cmds})
 
+        with patch.object(client, "_call", return_value=True) as mock_call:
+            scope = {"type": "all_private_chats"}
+            self.assertTrue(client.set_my_commands(cmds, scope=scope))
+            mock_call.assert_called_once_with("setMyCommands", {"commands": cmds, "scope": scope})
+
         with patch.object(client, "_call", return_value=False):
             self.assertFalse(client.set_my_commands(cmds))
+
+    def test_remove_keyboard_sends_reply_keyboard_remove(self) -> None:
+        client = TelegramClient("dummy-token")
+        with patch.object(client, "_call", return_value={"message_id": 77}) as mock_call:
+            mid = client.remove_keyboard(ALLOWED_ID, "Limpo!")
+            self.assertEqual(mid, 77)
+            mock_call.assert_called_once_with(
+                "sendMessage",
+                {
+                    "chat_id": ALLOWED_ID,
+                    "text": "Limpo!",
+                    "disable_web_page_preview": True,
+                    "reply_markup": {"remove_keyboard": True},
+                },
+            )
 
 
 if __name__ == "__main__":

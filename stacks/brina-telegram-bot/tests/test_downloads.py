@@ -14,6 +14,7 @@ from downloads import (
     DownloadError,
     DownloadInbox,
     MAX_QUEUED_JOBS,
+    MIN_FREE_BYTES_AFTER_EXTRACT,
     TDL_TOPIC_DOWNLOAD_TIMEOUT_SECONDS,
     X_VIDEO_FORMAT,
     YT_VIDEO_FORMAT,
@@ -25,15 +26,19 @@ from downloads import (
     build_yt_ytdlp_argv,
     build_ytdlp_argv,
     download_telegram_via_tdl,
+    extract_archive_7z,
+    extract_course_archives,
     extract_gdrive_urls,
     extract_gofile_ids,
     extract_telegram_urls,
     extract_x_urls,
     extract_yt_urls,
+    find_course_archives,
     is_geo_block_error,
     is_gofile_download_url,
     is_tdl_invalid_message_error,
     is_tdl_session_error,
+    parse_7z_slt_output,
     parse_course_command,
     parse_download_requests,
     parse_telegram_private_link,
@@ -41,6 +46,7 @@ from downloads import (
     resolve_destination,
     sanitize_course_name,
     sanitize_filename,
+    validate_archive_entry_path,
     validate_gdrive_url,
     validate_telegram_url,
     validate_x_url,
@@ -609,6 +615,180 @@ class TestDownloads(unittest.TestCase):
 
             inbox.clear_active_course()
             self.assertIsNone(inbox.get_active_course())
+
+    def test_find_course_archives_single_and_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            course_dir = Path(tmp) / "Python"
+            course_dir.mkdir()
+            (course_dir / "modulo1.zip").write_bytes(b"zip")
+            (course_dir / "modulo2.zip.001").write_bytes(b"part1")
+            (course_dir / "modulo2.zip.002").write_bytes(b"part2")
+            (course_dir / "modulo3.7z").write_bytes(b"7z")
+            (course_dir / "modulo4.7z.001").write_bytes(b"7z1")
+            (course_dir / "modulo4.7z.002").write_bytes(b"7z2")
+            (course_dir / "modulo5.rar").write_bytes(b"rar")
+            (course_dir / ".hidden.zip").write_bytes(b"hid")
+            (course_dir / "notes.txt").write_bytes(b"txt")
+            (course_dir / "extraido").mkdir()
+            (course_dir / "link.zip").symlink_to(course_dir / "modulo1.zip")
+
+            found = [p.name for p in find_course_archives(course_dir)]
+            self.assertEqual(
+                found,
+                [
+                    "modulo1.zip",
+                    "modulo2.zip.001",
+                    "modulo3.7z",
+                    "modulo4.7z.001",
+                    "modulo5.rar",
+                ],
+            )
+
+    def test_validate_archive_entry_path_and_parse_slt(self) -> None:
+        for safe in ("aula01/video.mp4", "modulo 1/notas.pdf", "readme.txt"):
+            self.assertTrue(validate_archive_entry_path(safe), safe)
+        for bad in (
+            "",
+            "../evil.txt",
+            "a/../../evil.txt",
+            "a\\..\\..\\evil.txt",
+            "/etc/passwd",
+            "\\windows\\system32\\cmd.exe",
+            "C:\\evil.exe",
+            "foo\x00bar",
+        ):
+            self.assertFalse(validate_archive_entry_path(bad), repr(bad))
+
+        sample_slt = (
+            "Listing archive: /srv/dados/midia/cursos/Python/curso.zip.001\n\n"
+            "--\n"
+            "Path = /srv/dados/midia/cursos/Python/curso.zip.001\n"
+            "Type = Split\n"
+            "Physical Size = 1000\n"
+            "----\n"
+            "Path = /srv/dados/midia/cursos/Python/curso.zip\n"
+            "Size = 2000\n\n"
+            "----------\n"
+            "Path = aula01/video.mp4\n"
+            "Folder = -\n"
+            "Size = 1500\n\n"
+            "Path = aula01/notas.pdf\n"
+            "Folder = -\n"
+            "Size = 500\n"
+        )
+        total, paths = parse_7z_slt_output(sample_slt)
+        self.assertEqual(total, 2000)
+        self.assertEqual(paths, ["aula01/video.mp4", "aula01/notas.pdf"])
+
+    def test_extract_archive_rejects_traversal_and_low_space(self) -> None:
+        class FakeUsage:
+            def __init__(self, free: int) -> None:
+                self.free = free
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp)
+            course_dir = mount / "midia" / "cursos" / "Python"
+            course_dir.mkdir(parents=True)
+            archive = course_dir / "curso.zip"
+            archive.write_bytes(b"zip")
+            fake_7z = mount / "7z"
+            fake_7z.write_text("#!/bin/sh\n")
+
+            traversal_slt = (
+                "----------\n"
+                "Path = ../escape.txt\n"
+                "Size = 100\n"
+            )
+            calls: list[list[str]] = []
+
+            def fake_run_trav(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+                calls.append(argv)
+                return (0, traversal_slt, "")
+
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_run_trav):
+                with self.assertRaises(DownloadError) as ctx:
+                    extract_archive_7z(
+                        archive,
+                        course_dir / "extraido",
+                        data_mount=mount,
+                        sevenz_bin=fake_7z,
+                        disk_usage=lambda _p: FakeUsage(100 * 1024**3),
+                    )
+            self.assertIn("inseguro", str(ctx.exception).lower())
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][:4], [str(fake_7z), "l", "-slt", "--"])
+
+            safe_slt = (
+                "----------\n"
+                "Path = aula01/video.mp4\n"
+                "Size = 5000000000\n"
+            )
+            calls.clear()
+
+            def fake_run_ok(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+                calls.append(argv)
+                if argv[1] == "l":
+                    return (0, safe_slt, "")
+                dest_arg = [a for a in argv if a.startswith("-o")][0][2:]
+                out_file = Path(dest_arg) / "aula01" / "video.mp4"
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                out_file.write_bytes(b"video")
+                return (0, "Everything is Ok\n", "")
+
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_run_ok):
+                with self.assertRaises(DownloadError) as ctx_space:
+                    extract_course_archives(
+                        "Python",
+                        data_mount=mount,
+                        sevenz_bin=fake_7z,
+                        ismount=lambda _p: True,
+                        disk_usage=lambda _p: FakeUsage(MIN_FREE_BYTES_AFTER_EXTRACT + 1000),
+                    )
+            self.assertIn("insuficiente", str(ctx_space.exception).lower())
+            self.assertTrue(all(c[1] == "l" for c in calls))
+
+            calls.clear()
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_run_ok):
+                safe_name, dest, file_count, arch_count = extract_course_archives(
+                    "Python",
+                    data_mount=mount,
+                    sevenz_bin=fake_7z,
+                    ismount=lambda _p: True,
+                    disk_usage=lambda _p: FakeUsage(MIN_FREE_BYTES_AFTER_EXTRACT + 10 * 1024**3),
+                )
+            self.assertEqual(safe_name, "Python")
+            self.assertEqual(dest, course_dir / "extraido")
+            self.assertEqual(file_count, 1)
+            self.assertEqual(arch_count, 1)
+            self.assertTrue(archive.is_file())
+            self.assertEqual(calls[1][:4], [str(fake_7z), "x", "-y", f"-o{dest}"])
+
+    def test_enqueue_unzip_guards_and_queue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp)
+            course_dir = mount / "midia" / "cursos" / "Docker 2026"
+            course_dir.mkdir(parents=True)
+            (course_dir / "curso.zip.001").write_bytes(b"p1")
+            store = StateStore(mount / "state.db")
+
+            inbox_unmounted = DownloadInbox(state=store, data_mount=mount, ismount=lambda _p: False)
+            msg, kb = inbox_unmounted.enqueue_unzip("Docker 2026")
+            self.assertIn("não está montado", msg)
+            self.assertIsNone(kb)
+
+            inbox = DownloadInbox(state=store, data_mount=mount, ismount=lambda _p: True)
+            msg_empty, _ = inbox.enqueue_unzip("../invalido")
+            self.assertIn("Uso: /deszipar", msg_empty)
+
+            msg_ok, kb_ok = inbox.enqueue_unzip("Docker 2026")
+            self.assertIn("Extração na fila", msg_ok)
+            self.assertIn("https://files.home.gabrielbrina.com.br/cursos/Docker%202026/extraido/", msg_ok)
+            self.assertIsNotNone(kb_ok)
+            jobs = store.list_download_jobs(limit=5)
+            self.assertEqual(len(jobs), 1)
+            self.assertEqual(jobs[0]["kind"], "unzip")
+            self.assertEqual(jobs[0]["url"], "Docker 2026")
+            self.assertEqual(jobs[0]["dest"], str(course_dir / "extraido"))
 
 
 if __name__ == "__main__":
