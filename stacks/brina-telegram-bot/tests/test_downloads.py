@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import tempfile
 import unittest
 
 from downloads import (
@@ -19,6 +20,7 @@ from downloads import (
     validate_gdrive_url,
     validate_x_url,
 )
+from state import StateStore
 
 
 class TestDownloads(unittest.TestCase):
@@ -157,6 +159,41 @@ class TestDownloads(unittest.TestCase):
         self.assertEqual(messages, [])
 
         self.assertIsNone(inbox.try_enqueue("/status", messages.append))
+
+    def test_sqlite_queue_bound_cancel_and_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            j1 = store.enqueue_download_job("gofile", "AbC1", "/srv/dados/midia/filmes", max_queued=2)
+            j2 = store.enqueue_download_job("x", "https://x.com/u/status/1", "/srv/dados/compartilhado/telegram/x", max_queued=2)
+            j3 = store.enqueue_download_job("gdrive", "https://drive.google.com/file/d/1/view", "/srv/dados/midia/filmes", max_queued=2)
+            self.assertIsNotNone(j1)
+            self.assertIsNotNone(j2)
+            self.assertIsNone(j3)  # bounded queue full
+
+            claimed = store.claim_next_download_job()
+            self.assertIsNotNone(claimed)
+            assert claimed is not None
+            self.assertEqual(claimed["id"], j1)
+            self.assertEqual(claimed["status"], "running")
+
+            # Crash recovery marks running as failed
+            self.assertEqual(store.recover_interrupted_downloads(), 1)
+            self.assertEqual(store.get_download_job(int(j1))["status"], "failed")
+
+            # Cancel queued job
+            self.assertTrue(store.cancel_download_job(int(j2)))
+            self.assertEqual(store.get_download_job(int(j2))["status"], "cancelled")
+            self.assertFalse(store.cancel_download_job(int(j2)))
+
+            inbox = DownloadInbox(state=store, ismount=lambda _p: True)
+            enq = inbox.enqueue_from_text("https://gofile.io/d/NewId99")
+            self.assertIsNotNone(enq)
+            assert enq is not None
+            reply, markup = enq
+            self.assertIn("na fila", reply)
+            self.assertIsNotNone(markup)
+            assert markup is not None
+            self.assertTrue(markup["inline_keyboard"][0][0]["callback_data"].startswith("dl:cancel:"))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ Wants=network-online.target
 Type=simple
 User=brina-telegram
 Group=brina-telegram
-SupplementaryGroups=media
+SupplementaryGroups=media brina-sunday
 UMask=0077
 WorkingDirectory=/opt/brina-telegram-bot
 EnvironmentFile=/etc/default/brina-telegram-bot
@@ -45,7 +45,7 @@ SocketBindDeny=any
 SystemCallFilter=~listen accept accept4
 StateDirectory=brina-telegram-bot
 StateDirectoryMode=0700
-ReadOnlyPaths=-/run/brina-health/public
+ReadOnlyPaths=-/run/brina-health/public -/srv/dados/compartilhado/kindle/sunday-edition
 ReadWritePaths=-/srv/dados/midia/filmes -/srv/dados/midia/series -/srv/dados/compartilhado/telegram/x
 InaccessiblePaths=-/run/docker.sock -/run/containerd
 

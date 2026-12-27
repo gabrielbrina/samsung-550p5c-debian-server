@@ -93,6 +93,24 @@ class StateStore:
                 );
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS download_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    dest TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    message_id INTEGER,
+                    result TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_download_jobs_status ON download_jobs(status, id);"
+            )
             conn.execute("COMMIT;")
         except Exception:
             conn.execute("ROLLBACK;")
@@ -296,10 +314,210 @@ class StateStore:
             conn.execute("BEGIN IMMEDIATE;")
             cur1 = conn.execute("DELETE FROM ai_requests WHERE ts < ?;", (cutoff,))
             cur2 = conn.execute("DELETE FROM alerts_sent WHERE sent_ts < ?;", (cutoff,))
+            cur3 = conn.execute(
+                "DELETE FROM download_jobs WHERE status IN ('done', 'failed', 'cancelled') AND updated_at < ?;",
+                (cutoff,),
+            )
             conn.execute("COMMIT;")
-            return int(cur1.rowcount) + int(cur2.rowcount)
+            return int(cur1.rowcount) + int(cur2.rowcount) + int(cur3.rowcount)
         except Exception:
             conn.execute("ROLLBACK;")
             raise
+        finally:
+            conn.close()
+
+    def recover_interrupted_downloads(self) -> int:
+        now = self._clock()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cur = conn.execute(
+                """
+                UPDATE download_jobs
+                SET status = 'failed', updated_at = ?, result = 'interrompido por reinício do bot'
+                WHERE status = 'running';
+                """,
+                (now,),
+            )
+            conn.execute("COMMIT;")
+            return int(cur.rowcount)
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def enqueue_download_job(
+        self,
+        kind: str,
+        url: str,
+        dest: str,
+        *,
+        max_queued: int = 10,
+    ) -> int | None:
+        now = self._clock()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM download_jobs WHERE status IN ('queued', 'running');"
+            ).fetchone()
+            if int(row["cnt"]) >= max_queued:
+                conn.execute("ROLLBACK;")
+                return None
+            cur = conn.execute(
+                """
+                INSERT INTO download_jobs(kind, url, dest, status, created_at, updated_at)
+                VALUES (?, ?, ?, 'queued', ?, ?);
+                """,
+                (kind, url, dest, now, now),
+            )
+            job_id = int(cur.lastrowid)
+            conn.execute("COMMIT;")
+            return job_id
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def set_download_job_message_id(self, job_id: int, message_id: int) -> None:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                "UPDATE download_jobs SET message_id = ? WHERE id = ?;",
+                (int(message_id), int(job_id)),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def claim_next_download_job(self) -> dict[str, object] | None:
+        now = self._clock()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                """
+                SELECT id, kind, url, dest, status, created_at, updated_at, message_id, result
+                FROM download_jobs
+                WHERE status = 'queued'
+                ORDER BY id ASC
+                LIMIT 1;
+                """
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK;")
+                return None
+            conn.execute(
+                "UPDATE download_jobs SET status = 'running', updated_at = ? WHERE id = ?;",
+                (now, int(row["id"])),
+            )
+            conn.execute("COMMIT;")
+            item = dict(row)
+            item["status"] = "running"
+            item["updated_at"] = now
+            return item
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def update_download_job(
+        self,
+        job_id: int,
+        *,
+        status: str | None = None,
+        result: str | None = None,
+    ) -> None:
+        now = self._clock()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            if status is not None and result is not None:
+                conn.execute(
+                    "UPDATE download_jobs SET status = ?, result = ?, updated_at = ? WHERE id = ?;",
+                    (status, result[:500], now, int(job_id)),
+                )
+            elif status is not None:
+                conn.execute(
+                    "UPDATE download_jobs SET status = ?, updated_at = ? WHERE id = ?;",
+                    (status, now, int(job_id)),
+                )
+            elif result is not None:
+                conn.execute(
+                    "UPDATE download_jobs SET result = ?, updated_at = ? WHERE id = ?;",
+                    (result[:500], now, int(job_id)),
+                )
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def cancel_download_job(self, job_id: int) -> bool:
+        now = self._clock()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cur = conn.execute(
+                """
+                UPDATE download_jobs
+                SET status = 'cancelled', updated_at = ?, result = 'cancelado pelo usuário'
+                WHERE id = ? AND status IN ('queued', 'running');
+                """,
+                (now, int(job_id)),
+            )
+            conn.execute("COMMIT;")
+            return int(cur.rowcount) > 0
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def get_download_job(self, job_id: int) -> dict[str, object] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT id, kind, url, dest, status, created_at, updated_at, message_id, result
+                FROM download_jobs
+                WHERE id = ?;
+                """,
+                (int(job_id),),
+            ).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_download_jobs(self, limit: int = 5) -> list[dict[str, object]]:
+        conn = self._connect()
+        try:
+            active = conn.execute(
+                """
+                SELECT id, kind, url, dest, status, created_at, updated_at, message_id, result
+                FROM download_jobs
+                WHERE status IN ('queued', 'running')
+                ORDER BY id ASC;
+                """
+            ).fetchall()
+            recent = conn.execute(
+                """
+                SELECT id, kind, url, dest, status, created_at, updated_at, message_id, result
+                FROM download_jobs
+                WHERE status NOT IN ('queued', 'running')
+                ORDER BY id DESC
+                LIMIT ?;
+                """,
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in active] + [dict(r) for r in recent]
         finally:
             conn.close()

@@ -1,0 +1,10 @@
+[Unit]
+Description=Send Brina daily/Sunday Telegram digest at 07:30 BRT
+
+[Timer]
+OnCalendar=*-*-* 07:30:00 America/Sao_Paulo
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

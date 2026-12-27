@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+from io import BytesIO
+import json
+from pathlib import Path
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from telegram_api import TelegramAPIError, TelegramClient, authorize_update, split_telegram_text
+from telegram_api import (
+    TelegramAPIError,
+    TelegramClient,
+    authorize_callback_query,
+    authorize_update,
+    split_telegram_text,
+)
 
 ALLOWED_ID = 123456789
 
@@ -74,6 +84,64 @@ class TestTelegramAuth(unittest.TestCase):
         self.assertGreater(len(chunks), 1)
         for chunk in chunks:
             self.assertLessEqual(len(chunk), 120)
+
+    def test_authorize_callback_query_fail_closed(self) -> None:
+        valid = {
+            "update_id": 10,
+            "callback_query": {
+                "id": "cb-123",
+                "data": "panel:saude",
+                "from": {"id": ALLOWED_ID, "is_bot": False},
+                "message": {"message_id": 42, "chat": {"id": ALLOWED_ID, "type": "private"}},
+            },
+        }
+        cb = authorize_callback_query(valid, ALLOWED_ID)
+        self.assertIsNotNone(cb)
+        assert cb is not None
+        self.assertEqual(cb.data, "panel:saude")
+        self.assertEqual(cb.message_id, 42)
+
+        bad_from = json.loads(json.dumps(valid))
+        bad_from["callback_query"]["from"]["id"] = 999
+        self.assertIsNone(authorize_callback_query(bad_from, ALLOWED_ID))
+
+        bad_bot = json.loads(json.dumps(valid))
+        bad_bot["callback_query"]["from"]["is_bot"] = True
+        self.assertIsNone(authorize_callback_query(bad_bot, ALLOWED_ID))
+
+        bad_chat = json.loads(json.dumps(valid))
+        bad_chat["callback_query"]["message"]["chat"]["type"] = "group"
+        self.assertIsNone(authorize_callback_query(bad_chat, ALLOWED_ID))
+
+        bad_data = json.loads(json.dumps(valid))
+        bad_data["callback_query"]["data"] = "x" * 65
+        self.assertIsNone(authorize_callback_query(bad_data, ALLOWED_ID))
+
+    def test_streaming_multipart_upload(self) -> None:
+        payload = b"0123456789abcdef" * 10000  # 160 KB (> 2 chunks of 64 KiB)
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = Path(tmp) / "BRINA-Sunday-2026-12-27.pdf"
+            doc.write_bytes(payload)
+
+            sent_chunks: list[bytes] = []
+            headers: dict[str, str] = {}
+            fake_resp = MagicMock()
+            fake_resp.read.return_value = b'{"ok":true,"result":{"message_id":7}}'
+            fake_resp.status = 200
+
+            fake_conn = MagicMock()
+            fake_conn.putheader.side_effect = lambda k, v: headers.__setitem__(k, v)
+            fake_conn.send.side_effect = lambda b: sent_chunks.append(bytes(b))
+            fake_conn.getresponse.return_value = fake_resp
+
+            client = TelegramClient("dummy-token")
+            with patch("telegram_api.http.client.HTTPSConnection", return_value=fake_conn):
+                client.send_document(ALLOWED_ID, doc, caption="Sunday")
+
+            body = b"".join(sent_chunks)
+            self.assertEqual(int(headers["Content-Length"]), len(body))
+            self.assertIn(payload, body)
+            self.assertGreaterEqual(len(sent_chunks), 5)  # prefix + 3 data chunks + suffix
 
 
 if __name__ == "__main__":

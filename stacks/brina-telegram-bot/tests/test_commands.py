@@ -7,8 +7,14 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from commands import CommandHandler, load_health_snapshot
+from commands import (
+    CommandHandler,
+    find_latest_sunday_edition,
+    load_health_snapshot,
+    resolve_sunday_edition_file,
+)
 from config import Config
+from state import StateStore
 
 FIXTURES = Path(__file__).parent / "fixtures"
 NOW_TS = datetime(2026, 12, 26, 0, 50, 0, tzinfo=timezone.utc).timestamp()
@@ -107,6 +113,52 @@ class TestCommands(unittest.TestCase):
             snap = load_health_snapshot(big, max_bytes=16384, clock=lambda: NOW_TS)
             self.assertFalse(snap.ok)
             self.assertIn("16 KiB", snap.reason)
+
+    def test_painel_fila_hoje_and_sunday_edition(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = StateStore(tmp_path / "state.db")
+            jid = store.enqueue_download_job("x", "https://x.com/u/status/1", "/srv/dados/compartilhado/telegram/x")
+            sunday_dir = tmp_path / "sunday"
+            sunday_dir.mkdir()
+            (sunday_dir / "BRINA-Sunday-2026-12-27.done").write_text("ok", encoding="utf-8")
+            (sunday_dir / "BRINA-Sunday-2026-12-27.epub").write_bytes(b"epub")
+            (sunday_dir / "BRINA-Sunday-2026-12-27.pdf").write_bytes(b"pdf")
+
+            h = CommandHandler(
+                _make_config(FIXTURES / "watchdog-ok.json"),
+                opencode=None,
+                state=store,
+                sunday_dir=sunday_dir,
+                systemd_show=lambda unit, _timeout: "active",
+                http_probe=lambda name, _timeout: "HTTP 200",
+                clock=lambda: NOW_TS,
+            )
+
+            painel_txt, painel_kb = h.cmd_painel()
+            self.assertIn("Painel BRINA", painel_txt)
+            self.assertIn("Downloads ativos/na fila: 1", painel_txt)
+            self.assertEqual(len(painel_kb["inline_keyboard"]), 3)
+
+            fila_txt, fila_kb = h.cmd_fila()
+            self.assertIn(f"#{jid}", fila_txt)
+            self.assertIsNotNone(fila_kb)
+            assert fila_kb is not None
+            self.assertEqual(fila_kb["inline_keyboard"][0][0]["callback_data"], f"dl:cancel:{jid}")
+
+            hoje_txt, hoje_kb = h.cmd_hoje()
+            self.assertIn("BRINA-Sunday-2026-12-27", hoje_txt)
+            self.assertIsNotNone(hoje_kb)
+            assert hoje_kb is not None
+            cb_datas = [btn["callback_data"] for btn in hoje_kb["inline_keyboard"][0]]
+            self.assertIn("sunday:epub:BRINA-Sunday-2026-12-27", cb_datas)
+            self.assertIn("sunday:pdf:BRINA-Sunday-2026-12-27", cb_datas)
+
+            ed = find_latest_sunday_edition(sunday_dir)
+            self.assertIsNotNone(ed)
+            self.assertIsNotNone(resolve_sunday_edition_file("BRINA-Sunday-2026-12-27", "pdf", sunday_dir))
+            self.assertIsNone(resolve_sunday_edition_file("../etc/passwd", "pdf", sunday_dir))
+            self.assertIsNone(resolve_sunday_edition_file("BRINA-Sunday-2026-12-27", "sh", sunday_dir))
 
 
 if __name__ == "__main__":

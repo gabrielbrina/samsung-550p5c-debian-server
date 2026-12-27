@@ -44,7 +44,9 @@ GOFILE_UA = (
 )
 CHUNK_SIZE = 256 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 1800
-MAX_CONCURRENT_DOWNLOADS = 2
+MAX_CONCURRENT_DOWNLOADS = 1
+MAX_QUEUED_JOBS = 10
+PROGRESS_EDIT_INTERVAL_SECONDS = 12.0
 
 _GOFILE_URL_RE = re.compile(r"https?://(?:www\.)?gofile\.io/d/([A-Za-z0-9]+)", re.IGNORECASE)
 _URL_CANDIDATE_RE = re.compile(r"https?://[^\s<>'\"]+", re.IGNORECASE)
@@ -280,7 +282,14 @@ def _http_json(url: str, *, method: str = "GET", headers: dict[str, str] | None 
     return data
 
 
-def download_gofile(content_id: str, dest: Path, *, timeout: int = DOWNLOAD_TIMEOUT_SECONDS) -> list[Path]:
+def download_gofile(
+    content_id: str,
+    dest: Path,
+    *,
+    timeout: int = DOWNLOAD_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> list[Path]:
     """Download all files from a Gofile content ID using Python stdlib."""
     if not _SAFE_CONTENT_ID_RE.fullmatch(content_id):
         raise DownloadError("ID do Gofile inválido.")
@@ -331,7 +340,10 @@ def download_gofile(content_id: str, dest: Path, *, timeout: int = DOWNLOAD_TIME
     _make_dir(target_dir)
 
     downloaded: list[Path] = []
+    last_report = 0.0
     for item in items:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadError("Download cancelado.")
         if not isinstance(item, dict) or item.get("type") != "file":
             continue
         file_url = item.get("link")
@@ -346,13 +358,28 @@ def download_gofile(content_id: str, dest: Path, *, timeout: int = DOWNLOAD_TIME
             method="GET",
             headers={"User-Agent": GOFILE_UA, "Cookie": f"accountToken={token}"},
         )
+        received = 0
         try:
             with urlopen(req, timeout=timeout) as resp, part_path.open("wb") as fh:
+                total = 0
+                try:
+                    total = int(resp.headers.get("Content-Length") or "0")
+                except ValueError:
+                    total = 0
                 while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        part_path.unlink(missing_ok=True)
+                        raise DownloadError("Download cancelado.")
                     chunk = resp.read(CHUNK_SIZE)
                     if not chunk:
                         break
                     fh.write(chunk)
+                    received += len(chunk)
+                    now = time.monotonic()
+                    if on_progress is not None and (now - last_report) >= PROGRESS_EDIT_INTERVAL_SECONDS:
+                        last_report = now
+                        pct = f" ({int((received / total) * 100)}%)" if total > 0 else ""
+                        on_progress(f"⬇️ {fname}: {_format_size(received)}{pct}")
         except (HTTPError, URLError, OSError) as exc:
             try:
                 part_path.unlink(missing_ok=True)
@@ -367,12 +394,62 @@ def download_gofile(content_id: str, dest: Path, *, timeout: int = DOWNLOAD_TIME
     return downloaded
 
 
+def _run_cancellable_subprocess(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    timeout: int,
+    cancel_event: threading.Event | None = None,
+    on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
+) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.Popen(
+            argv,
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+    except OSError as exc:
+        raise DownloadError(f"Falha ao executar {Path(argv[0]).name}: {exc}") from None
+
+    if on_proc is not None:
+        on_proc(proc)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                raise DownloadError("Download cancelado.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise DownloadError(f"Tempo limite ({timeout}s) excedido no download.")
+            try:
+                stdout, stderr = proc.communicate(timeout=min(1.0, remaining))
+                return proc.returncode, stdout or "", stderr or ""
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if on_proc is not None:
+            on_proc(None)
+
+
 def download_gdrive(
     url: str,
     dest: Path,
     *,
     gdown_bin: Path = DEFAULT_GDOWN_BIN,
     timeout: int = DOWNLOAD_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+    on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> None:
     """Download a Google Drive file or folder via the existing gdown CLI (shell=False)."""
     if not gdown_bin.is_file():
@@ -385,24 +462,16 @@ def download_gdrive(
         "XDG_CACHE_HOME": "/tmp/gdown-cache",
         "LANG": "C.UTF-8",
     }
-    try:
-        proc = subprocess.run(
-            argv,
-            shell=False,
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        raise DownloadError(f"Tempo limite ({timeout}s) excedido no download do Google Drive.") from None
-    except OSError as exc:
-        raise DownloadError(f"Falha ao executar gdown: {exc}") from None
-
-    if proc.returncode != 0:
-        tail = (proc.stdout + proc.stderr).strip()[-1000:]
-        raise DownloadError(tail or f"gdown saiu com código {proc.returncode}")
+    rc, stdout, stderr = _run_cancellable_subprocess(
+        argv,
+        env=env,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_proc=on_proc,
+    )
+    if rc != 0:
+        tail = (stdout + stderr).strip()[-1000:]
+        raise DownloadError(tail or f"gdown saiu com código {rc}")
 
     for entry in dest.iterdir():
         _set_media_permissions(entry)
@@ -414,6 +483,8 @@ def download_x_video(
     *,
     ytdlp_bin: Path = DEFAULT_YTDLP_BIN,
     timeout: int = X_DOWNLOAD_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+    on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> list[Path]:
     """Download an X/Twitter video via yt-dlp (shell=False) into dest."""
     if not ytdlp_bin.is_file():
@@ -426,28 +497,20 @@ def download_x_video(
         "XDG_CACHE_HOME": "/tmp/ytdlp-cache",
         "LANG": "C.UTF-8",
     }
-    try:
-        proc = subprocess.run(
-            argv,
-            shell=False,
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        raise DownloadError(f"Tempo limite ({timeout}s) excedido no download do X.") from None
-    except OSError as exc:
-        raise DownloadError(f"Falha ao executar yt-dlp: {exc}") from None
-
-    if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout).strip()[-1000:]
-        raise DownloadError(tail or f"yt-dlp saiu com código {proc.returncode}")
+    rc, stdout, stderr = _run_cancellable_subprocess(
+        argv,
+        env=env,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_proc=on_proc,
+    )
+    if rc != 0:
+        tail = (stderr or stdout).strip()[-1000:]
+        raise DownloadError(tail or f"yt-dlp saiu com código {rc}")
 
     downloaded: list[Path] = []
     dest_resolved = dest.resolve()
-    for line in proc.stdout.splitlines():
+    for line in stdout.splitlines():
         candidate = line.strip()
         if not candidate:
             continue
@@ -462,22 +525,123 @@ def download_x_video(
 
 
 class DownloadInbox:
-    """Runs Gofile, Google Drive, and X/Twitter downloads in bounded background threads."""
+    """Bounded SQLite download queue drained by 1 fixed background worker thread."""
 
     def __init__(
         self,
+        state: object | None = None,
         *,
         data_mount: Path = DATA_MOUNT,
         gdown_bin: Path = DEFAULT_GDOWN_BIN,
         ytdlp_bin: Path = DEFAULT_YTDLP_BIN,
         ismount: Callable[[str], bool] = os.path.ismount,
-        max_concurrent: int = MAX_CONCURRENT_DOWNLOADS,
+        max_queued: int = MAX_QUEUED_JOBS,
+        notify: Callable[[str, dict | None], int | None] | None = None,
+        edit_message: Callable[[int, str, dict | None], None] | None = None,
+        send_video: Callable[[Path, str], None] | None = None,
     ) -> None:
+        self._state = state
         self._data_mount = data_mount
         self._gdown_bin = gdown_bin
         self._ytdlp_bin = ytdlp_bin
         self._ismount = ismount
-        self._sem = threading.Semaphore(max_concurrent)
+        self._max_queued = max_queued
+        self._notify = notify
+        self._edit_message = edit_message
+        self._send_video = send_video
+
+        self._wakeup = threading.Event()
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._active_job_id: int | None = None
+        self._active_cancel = threading.Event()
+        self._active_proc: subprocess.Popen[str] | None = None
+        self._worker: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._state is None:
+            return
+        self._state.recover_interrupted_downloads()
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._stop.clear()
+        self._worker = threading.Thread(target=self._worker_loop, name="dl-worker", daemon=True)
+        self._worker.start()
+        self._wakeup.set()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._lock:
+            self._active_cancel.set()
+            if self._active_proc is not None:
+                try:
+                    self._active_proc.terminate()
+                except OSError:
+                    pass
+        self._wakeup.set()
+        if self._worker is not None:
+            self._worker.join(timeout=5.0)
+
+    def cancel_job(self, job_id: int) -> bool:
+        if self._state is None:
+            return False
+        cancelled = bool(self._state.cancel_download_job(job_id))
+        with self._lock:
+            if self._active_job_id == job_id:
+                self._active_cancel.set()
+                if self._active_proc is not None:
+                    try:
+                        self._active_proc.terminate()
+                    except OSError:
+                        pass
+        return cancelled
+
+    @staticmethod
+    def cancel_markup(job_id: int) -> dict:
+        return {"inline_keyboard": [[{"text": f"❌ Cancelar #{job_id}", "callback_data": f"dl:cancel:{job_id}"}]]}
+
+    def enqueue_from_text(self, text: str) -> tuple[str, dict | None] | None:
+        """If text has supported URLs, persist jobs in SQLite and wake the single worker."""
+        requests = parse_download_requests(text, data_mount=self._data_mount)
+        if not requests:
+            return None
+
+        if not self._ismount(str(self._data_mount)):
+            return (f"🔴 {self._data_mount} não está montado! Download não iniciado.", None)
+
+        if self._state is None:
+            return ("⚠️ Fila de downloads não inicializada.", None)
+
+        enqueued: list[tuple[int, DownloadRequest]] = []
+        rejected = 0
+        for req in requests:
+            job_id = self._state.enqueue_download_job(
+                req.kind,
+                req.target,
+                str(req.dest),
+                max_queued=self._max_queued,
+            )
+            if job_id is None:
+                rejected += 1
+            else:
+                enqueued.append((job_id, req))
+
+        if not enqueued:
+            return (f"⚠️ Fila cheia (máximo {self._max_queued} downloads). Use /fila para gerenciar.", None)
+
+        lines: list[str] = []
+        buttons: list[list[dict]] = []
+        for job_id, req in enqueued:
+            label = {"gofile": "📦 Gofile", "gdrive": "☁️ Google Drive", "x": "🐦 Vídeo do X"}[req.kind]
+            lines.append(f"{label} na fila (#{job_id}) → {req.dest}")
+            buttons.append([{"text": f"❌ Cancelar #{job_id}", "callback_data": f"dl:cancel:{job_id}"}])
+        if rejected:
+            lines.append(f"⚠️ {rejected} link(s) ignorado(s): fila cheia ({self._max_queued}).")
+        lines.append("Use /fila para acompanhar. Te aviso aqui assim que terminar!")
+
+        self._wakeup.set()
+        markup = {"inline_keyboard": buttons} if buttons else None
+        return ("\n".join(lines), markup)
 
     def try_enqueue(
         self,
@@ -485,95 +649,145 @@ class DownloadInbox:
         notify: Callable[[str], None],
         send_video: Callable[[Path, str], None] | None = None,
     ) -> str | None:
-        """If text contains supported URLs, enqueue downloads and return immediate reply."""
+        """Backwards-compatible wrapper checking URLs and mount state."""
         requests = parse_download_requests(text, data_mount=self._data_mount)
         if not requests:
             return None
-
         if not self._ismount(str(self._data_mount)):
             return f"🔴 {self._data_mount} não está montado! Download não iniciado."
+        if self._state is not None:
+            res = self.enqueue_from_text(text)
+            return res[0] if res is not None else None
+        return None
 
-        lines: list[str] = []
-        for req in requests:
-            if req.kind == "gofile":
-                lines.append(f"📦 Gofile na fila: {req.target} → {req.dest}")
-            elif req.kind == "gdrive":
-                lines.append(f"☁️ Google Drive na fila → {req.dest}")
+    def _set_active_proc(self, proc: subprocess.Popen[str] | None) -> None:
+        with self._lock:
+            self._active_proc = proc
+
+    def _worker_loop(self) -> None:
+        while not self._stop.is_set():
+            job = self._state.claim_next_download_job() if self._state is not None else None
+            if job is None:
+                self._wakeup.wait(timeout=2.0)
+                self._wakeup.clear()
+                continue
+            self._execute_job(job)
+
+    def _execute_job(self, job: dict[str, object]) -> None:
+        job_id = int(job["id"])
+        kind = str(job["kind"])
+        target = str(job["url"])
+        dest = Path(str(job["dest"]))
+        msg_id = int(job["message_id"]) if type(job.get("message_id")) is int else None
+
+        cancel_event = threading.Event()
+        with self._lock:
+            self._active_job_id = job_id
+            self._active_cancel = cancel_event
+            self._active_proc = None
+
+        def _report(text: str, *, active: bool) -> None:
+            if msg_id is not None and self._edit_message is not None:
+                try:
+                    self._edit_message(msg_id, text, self.cancel_markup(job_id) if active else None)
+                    return
+                except Exception:
+                    pass
+            if not active and self._notify is not None:
+                try:
+                    self._notify(text, None)
+                except Exception:
+                    pass
+
+        try:
+            if not self._ismount(str(self._data_mount)):
+                raise DownloadError(f"{self._data_mount} não está montado.")
+
+            _report(f"⏳ #{job_id} ({kind}) baixando para {dest}...", active=True)
+
+            if kind == "gofile":
+                files = download_gofile(
+                    target,
+                    dest,
+                    cancel_event=cancel_event,
+                    on_progress=lambda p: _report(f"⏳ #{job_id} (gofile)\n{p}", active=True),
+                )
+                if not files:
+                    self._state.update_download_job(job_id, status="done", result="0 arquivos")
+                    _report(f"⚠️ #{job_id} Gofile {target}: nenhum arquivo encontrado.", active=False)
+                    return
+                names = "\n".join(f"• {p.name}" for p in files[:10])
+                self._state.update_download_job(job_id, status="done", result=f"{len(files)} arquivo(s)")
+                _report(
+                    f"✅ #{job_id} Gofile concluído ({len(files)} arquivo(s)) em {dest}!\n"
+                    f"{names}\n"
+                    "O Jellyfin detectará os arquivos em breve.",
+                    active=False,
+                )
+            elif kind == "gdrive":
+                download_gdrive(
+                    target,
+                    dest,
+                    gdown_bin=self._gdown_bin,
+                    cancel_event=cancel_event,
+                    on_proc=self._set_active_proc,
+                )
+                self._state.update_download_job(job_id, status="done", result="concluído")
+                _report(
+                    f"✅ #{job_id} Google Drive concluído!\n"
+                    f"Salvo em {dest}.\n"
+                    "O Jellyfin detectará os arquivos em breve.",
+                    active=False,
+                )
+            elif kind == "x":
+                files = download_x_video(
+                    target,
+                    dest,
+                    ytdlp_bin=self._ytdlp_bin,
+                    cancel_event=cancel_event,
+                    on_proc=self._set_active_proc,
+                )
+                if not files:
+                    self._state.update_download_job(job_id, status="done", result="0 vídeos")
+                    _report(f"⚠️ #{job_id} X: nenhum vídeo encontrado.", active=False)
+                    return
+                summary_lines: list[str] = []
+                for fpath in files:
+                    size_bytes = fpath.stat().st_size
+                    size_txt = _format_size(size_bytes)
+                    summary_lines.append(f"• {fpath.name} ({size_txt})")
+                    if (
+                        self._send_video is not None
+                        and fpath.suffix.lower() == ".mp4"
+                        and 0 < size_bytes <= X_MAX_TELEGRAM_VIDEO_BYTES
+                    ):
+                        try:
+                            self._send_video(fpath, f"🎬 {fpath.name} ({size_txt})")
+                        except Exception as exc:
+                            logging.warning("Failed to send X video back on Telegram: %s", exc)
+                self._state.update_download_job(job_id, status="done", result=summary_lines[0][:200])
+                _report(
+                    f"✅ #{job_id} Vídeo do X concluído!\n"
+                    + "\n".join(summary_lines)
+                    + f"\nSalvo em {dest}",
+                    active=False,
+                )
             else:
-                lines.append(f"🐦 Vídeo do X na fila → {req.dest}")
-            thread = threading.Thread(
-                target=self._run_one,
-                args=(req, notify, send_video),
-                name=f"dl-{req.kind}",
-                daemon=True,
-            )
-            thread.start()
-
-        lines.append("Te aviso aqui assim que terminar!")
-        return "\n".join(lines)
-
-    def _run_one(
-        self,
-        req: DownloadRequest,
-        notify: Callable[[str], None],
-        send_video: Callable[[Path, str], None] | None = None,
-    ) -> None:
-        with self._sem:
-            try:
-                if req.kind == "gofile":
-                    files = download_gofile(req.target, req.dest)
-                    if not files:
-                        notify(f"⚠️ Nenhum arquivo encontrado em Gofile {req.target}.")
-                        return
-                    names = "\n".join(f"• {p.name}" for p in files[:15])
-                    notify(
-                        f"✅ Gofile concluído ({len(files)} arquivo(s)) em {req.dest}!\n"
-                        f"{names}\n"
-                        "O Jellyfin detectará os arquivos em breve."
-                    )
-                elif req.kind == "gdrive":
-                    download_gdrive(req.target, req.dest, gdown_bin=self._gdown_bin)
-                    notify(
-                        f"✅ Google Drive concluído!\n"
-                        f"Salvo em {req.dest}.\n"
-                        "O Jellyfin detectará os arquivos em breve."
-                    )
-                else:
-                    files = download_x_video(req.target, req.dest, ytdlp_bin=self._ytdlp_bin)
-                    if not files:
-                        notify(f"⚠️ Nenhum vídeo encontrado em {req.target}.")
-                        return
-                    summary_lines: list[str] = []
-                    for fpath in files:
-                        size_bytes = fpath.stat().st_size
-                        size_txt = _format_size(size_bytes)
-                        summary_lines.append(f"• {fpath.name} ({size_txt})")
-                        if (
-                            send_video is not None
-                            and fpath.suffix.lower() == ".mp4"
-                            and 0 < size_bytes <= X_MAX_TELEGRAM_VIDEO_BYTES
-                        ):
-                            try:
-                                send_video(fpath, f"🎬 {fpath.name} ({size_txt})")
-                            except Exception as exc:
-                                logging.warning("Failed to send X video back on Telegram: %s", exc)
-                    notify(
-                        f"✅ Vídeo do X concluído ({len(files)} arquivo(s))!\n"
-                        + "\n".join(summary_lines)
-                        + f"\nSalvo em {req.dest}"
-                    )
-            except DownloadError as exc:
-                logging.warning("Download failed (%s): %s", req.kind, exc)
-                if req.kind == "gofile":
-                    label = f"Gofile {req.target}"
-                    extra = ""
-                elif req.kind == "gdrive":
-                    label = "Google Drive"
-                    extra = " (verifique se está como 'Qualquer pessoa com o link')"
-                else:
-                    label = "X/Twitter"
-                    extra = ""
-                notify(f"❌ Falha no {label}{extra}:\n{str(exc)[:1000]}")
-            except Exception as exc:
-                logging.error("Unexpected download error (%s): %s", req.kind, type(exc).__name__)
-                notify(f"❌ Erro interno no download ({req.kind}).")
+                raise DownloadError(f"Tipo de download desconhecido: {kind}")
+        except DownloadError as exc:
+            if cancel_event.is_set() or "cancelado" in str(exc).lower():
+                self._state.update_download_job(job_id, status="cancelled", result="cancelado pelo usuário")
+                _report(f"🛑 #{job_id} ({kind}) cancelado.", active=False)
+            else:
+                logging.warning("Download #%s (%s) failed: %s", job_id, kind, exc)
+                self._state.update_download_job(job_id, status="failed", result=str(exc)[:300])
+                extra = " (verifique se está como 'Qualquer pessoa com o link')" if kind == "gdrive" else ""
+                _report(f"❌ #{job_id} Falha no {kind}{extra}:\n{str(exc)[:900]}", active=False)
+        except Exception as exc:
+            logging.error("Unexpected download #%s (%s) error: %s", job_id, kind, type(exc).__name__)
+            self._state.update_download_job(job_id, status="failed", result=type(exc).__name__)
+            _report(f"❌ #{job_id} Erro interno no download ({kind}).", active=False)
+        finally:
+            with self._lock:
+                self._active_job_id = None
+                self._active_proc = None

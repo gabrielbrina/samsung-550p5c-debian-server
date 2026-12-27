@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import http.client
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -14,6 +15,9 @@ from typing import Any, Callable
 
 from config import Config
 from opencode_go import OpenCodeGoClient
+
+SUNDAY_EDITION_DIR = Path("/srv/dados/compartilhado/kindle/sunday-edition")
+SUNDAY_STEM_RE = re.compile(r"^BRINA-Sunday-\d{4}-\d{2}-\d{2}$")
 
 ALLOWED_UNITS: tuple[str, ...] = (
     "ssh.service",
@@ -34,6 +38,10 @@ LOCAL_PROBES: dict[str, tuple[str, int, str]] = {
 
 HELP_TEXT = (
     "Comandos disponíveis:\n"
+    "/painel — painel interativo com botões\n"
+    "/hoje — resumo diário + Sunday Edition (.done)\n"
+    "/fila — downloads ativos e recentes\n"
+    "/cinema — status do Jellyfin e últimos downloads\n"
     "/status — serviços essenciais e endpoints locais\n"
     "/disco — SSD, HDD (/srv/dados) e espaço livre\n"
     "/backup — último backup pCloud, .verified e cryptcheck\n"
@@ -46,6 +54,73 @@ HELP_TEXT = (
     "• Gofile ou Google Drive → /srv/dados/midia/filmes (adicione 'série' para /srv/dados/midia/series)\n"
     "• X / Twitter (x.com, twitter.com, fxtwitter.com, vxtwitter.com) → /srv/dados/compartilhado/telegram/x"
 )
+
+
+def build_panel_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🩺 Saúde", "callback_data": "panel:saude"},
+                {"text": "📥 Fila", "callback_data": "panel:fila"},
+            ],
+            [
+                {"text": "📚 Livros", "callback_data": "panel:livros"},
+                {"text": "🎬 Cinema", "callback_data": "panel:cinema"},
+            ],
+            [
+                {"text": "☀️ Hoje", "callback_data": "panel:hoje"},
+                {"text": "🔄 Atualizar", "callback_data": "panel:main"},
+            ],
+        ]
+    }
+
+
+def find_latest_sunday_edition(directory: Path = SUNDAY_EDITION_DIR) -> dict[str, Any] | None:
+    """Return metadata for the newest BRINA-Sunday-YYYY-MM-DD.done edition, if readable."""
+    try:
+        if not directory.is_dir():
+            return None
+        markers = sorted(
+            (p for p in directory.glob("BRINA-Sunday-*.done") if SUNDAY_STEM_RE.fullmatch(p.stem)),
+            key=lambda p: p.stem,
+            reverse=True,
+        )
+    except OSError:
+        return None
+    if not markers:
+        return None
+    done = markers[0]
+    stem = done.stem
+    epub = directory / f"{stem}.epub"
+    pdf = directory / f"{stem}.pdf"
+    return {
+        "stem": stem,
+        "done": done,
+        "epub": epub if epub.is_file() else None,
+        "pdf": pdf if pdf.is_file() else None,
+    }
+
+
+def resolve_sunday_edition_file(
+    stem: str,
+    fmt: str,
+    directory: Path = SUNDAY_EDITION_DIR,
+) -> Path | None:
+    """Safely resolve a validated Sunday Edition EPUB or PDF file path."""
+    if not SUNDAY_STEM_RE.fullmatch(stem):
+        return None
+    if fmt not in ("epub", "pdf"):
+        return None
+    done = directory / f"{stem}.done"
+    target = directory / f"{stem}.{fmt}"
+    try:
+        if not done.is_file() or not target.is_file():
+            return None
+        if target.resolve().parent != directory.resolve():
+            return None
+    except OSError:
+        return None
+    return target
 
 
 @dataclass(frozen=True)
@@ -184,12 +259,16 @@ class CommandHandler:
         config: Config,
         opencode: OpenCodeGoClient | None = None,
         *,
+        state: Any | None = None,
+        sunday_dir: Path = SUNDAY_EDITION_DIR,
         systemd_show: Callable[[str, int], str] = default_systemd_show,
         http_probe: Callable[[str, int], str] = default_http_probe,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._config = config
         self._opencode = opencode
+        self._state = state
+        self._sunday_dir = sunday_dir
         self._systemd_show = systemd_show
         self._http_probe = http_probe
         self._clock = clock
@@ -210,31 +289,181 @@ class CommandHandler:
         return f"Watchdog: ok ({snap.age_seconds}s atrás)"
 
     def handle(self, text: str) -> str:
+        reply, _markup = self.handle_with_markup(text)
+        return reply
+
+    def handle_with_markup(self, text: str) -> tuple[str, dict[str, Any] | None]:
         parts = text.strip().split(maxsplit=1)
         if not parts:
-            return HELP_TEXT
+            return (HELP_TEXT, None)
         raw_cmd = parts[0].split("@", 1)[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
 
         if raw_cmd in ("/start", "/help"):
-            return HELP_TEXT
+            return (HELP_TEXT, build_panel_keyboard())
+        if raw_cmd == "/painel":
+            return self.cmd_painel()
+        if raw_cmd == "/hoje":
+            return self.cmd_hoje()
+        if raw_cmd == "/fila":
+            return self.cmd_fila()
+        if raw_cmd == "/cinema":
+            return self.cmd_cinema()
         if raw_cmd == "/status":
-            return self.cmd_status()
+            return (self.cmd_status(), None)
         if raw_cmd == "/disco":
-            return self.cmd_disco()
+            return (self.cmd_disco(), None)
         if raw_cmd == "/backup":
-            return self.cmd_backup()
+            return (self.cmd_backup(), None)
         if raw_cmd == "/saude":
-            return self.cmd_saude()
+            return (self.cmd_saude(), None)
         if raw_cmd == "/livros":
-            return self.cmd_livros()
+            return (self.cmd_livros(), None)
         if raw_cmd == "/torrents":
-            return self.cmd_torrents()
+            return (self.cmd_torrents(), None)
         if raw_cmd == "/go":
             if self._opencode is None:
-                return "OpenCode Go está desativado (OPENCODE_ENABLED=false)."
-            return self._opencode.ask(arg)
-        return "Comando não reconhecido. Use /help para ver os comandos disponíveis."
+                return ("OpenCode Go está desativado (OPENCODE_ENABLED=false).", None)
+            return (self._opencode.ask(arg), None)
+        return ("Comando não reconhecido. Use /help ou /painel.", None)
+
+    def render_panel_view(self, view: str) -> tuple[str, dict[str, Any]]:
+        if view == "saude":
+            return (self.cmd_saude(), build_panel_keyboard())
+        if view == "livros":
+            return (self.cmd_livros(), build_panel_keyboard())
+        if view == "cinema":
+            text, _ = self.cmd_cinema()
+            return (text, build_panel_keyboard())
+        if view == "fila":
+            text, fila_kb = self.cmd_fila()
+            rows = list(fila_kb["inline_keyboard"]) if fila_kb and "inline_keyboard" in fila_kb else []
+            rows.extend(build_panel_keyboard()["inline_keyboard"])
+            return (text, {"inline_keyboard": rows})
+        if view == "hoje":
+            text, hoje_kb = self.cmd_hoje()
+            rows = list(hoje_kb["inline_keyboard"]) if hoje_kb and "inline_keyboard" in hoje_kb else []
+            rows.extend(build_panel_keyboard()["inline_keyboard"])
+            return (text, {"inline_keyboard": rows})
+        return self.cmd_painel()
+
+    def cmd_painel(self) -> tuple[str, dict[str, Any]]:
+        snap = self._health()
+        jobs = self._state.list_download_jobs(limit=5) if self._state is not None else []
+        active_cnt = sum(1 for j in jobs if j.get("status") in ("queued", "running"))
+        healthy = snap.data.get("healthy") if (snap.ok and snap.data) else None
+        cpu = snap.data.get("cpu_c") if (snap.ok and snap.data) else None
+        cpu_txt = f"{cpu}°C" if type(cpu) in (int, float) else "n/d"
+        text = (
+            "🎛 Painel BRINA\n"
+            f"- {self._health_banner(snap)}\n"
+            f"- Healthy: {healthy if type(healthy) is bool else 'n/d'} | CPU: {cpu_txt}\n"
+            f"- Downloads ativos/na fila: {active_cnt}\n"
+            "Escolha uma seção abaixo:"
+        )
+        return (text, build_panel_keyboard())
+
+    def cmd_fila(self) -> tuple[str, dict[str, Any] | None]:
+        if self._state is None:
+            return ("📥 Fila de downloads indisponível.", None)
+        jobs = self._state.list_download_jobs(limit=5)
+        if not jobs:
+            return ("📥 Fila vazia. Envie um link do Gofile, Google Drive ou X!", None)
+        icons = {
+            "queued": "🕒",
+            "running": "⏳",
+            "done": "✅",
+            "failed": "❌",
+            "cancelled": "🛑",
+        }
+        lines = ["📥 Fila de downloads:"]
+        buttons: list[list[dict[str, str]]] = []
+        for job in jobs:
+            jid = int(job["id"])
+            status = str(job.get("status", "?"))
+            kind = str(job.get("kind", "?"))
+            icon = icons.get(status, "•")
+            result = str(job.get("result") or "").strip()
+            suffix = f" — {result[:60]}" if result else ""
+            lines.append(f"{icon} #{jid} [{kind}] {status}{suffix}")
+            if status in ("queued", "running"):
+                buttons.append([{"text": f"❌ Cancelar #{jid}", "callback_data": f"dl:cancel:{jid}"}])
+        markup = {"inline_keyboard": buttons} if buttons else None
+        return ("\n".join(lines), markup)
+
+    def cmd_cinema(self) -> tuple[str, dict[str, Any] | None]:
+        timeout = self._config.local_probe_timeout_seconds
+        lines = [
+            "🎬 Cinema (BRINAFLIX):",
+            f"- jellyfin.service: {self._systemd_show('jellyfin.service', timeout)}",
+            f"- Jellyfin (:8096): {self._http_probe('jellyfin', timeout)}",
+            "- Acesso: https://flix.home.gabrielbrina.com.br",
+        ]
+        if self._state is not None:
+            recent = [
+                j
+                for j in self._state.list_download_jobs(limit=5)
+                if j.get("kind") in ("gofile", "gdrive") and j.get("status") == "done"
+            ]
+            if recent:
+                lines.append("Últimos downloads de mídia:")
+                for job in recent[:3]:
+                    lines.append(f"• #{job['id']} ({job['kind']}): {job.get('result') or 'concluído'}")
+        return ("\n".join(lines), None)
+
+    def cmd_hoje(self) -> tuple[str, dict[str, Any] | None]:
+        snap = self._health()
+        lines = ["☀️ Resumo BRINA (Hoje):", f"- {self._health_banner(snap)}"]
+        if snap.ok and snap.data is not None:
+            healthy = snap.data.get("healthy")
+            cpu = snap.data.get("cpu_c")
+            cpu_txt = f"{cpu}°C" if type(cpu) in (int, float) else "n/d"
+            ssd = snap.data.get("ssd") if isinstance(snap.data.get("ssd"), dict) else {}
+            hdd = snap.data.get("hdd") if isinstance(snap.data.get("hdd"), dict) else {}
+            backup = snap.data.get("backup") if isinstance(snap.data.get("backup"), dict) else {}
+            books = snap.data.get("books") if isinstance(snap.data.get("books"), dict) else {}
+            lines.append(f"- Saúde: healthy={healthy} | CPU={cpu_txt}")
+            lines.append(
+                f"- SSD: SMART={ssd.get('smart', 'n/d')}, livre={_format_bytes(ssd.get('free_bytes'))}"
+            )
+            lines.append(
+                f"- HDD: montado={hdd.get('mounted', 'n/d')}, SMART={hdd.get('smart', 'n/d')}, "
+                f"livre={_format_bytes(hdd.get('free_bytes'))}"
+            )
+            lines.append(
+                f"- Backup pCloud: run={backup.get('pcloud_run_id') or backup.get('run_id') or 'n/d'}, "
+                f"verified={backup.get('pcloud_verified', 'n/d')}, "
+                f"completo={backup.get('pcloud_complete', 'n/d')}"
+            )
+            snap_at = backup.get("brinabooks_latest") or books.get("snapshot_at") or "n/d"
+            lines.append(f"- BrinaBooks snapshot: {snap_at}")
+        else:
+            lines.append("- Métricas do watchdog indisponíveis no momento.")
+
+        if self._state is not None:
+            jobs = self._state.list_download_jobs(limit=3)
+            if jobs:
+                done_cnt = sum(1 for j in jobs if j.get("status") == "done")
+                active_cnt = sum(1 for j in jobs if j.get("status") in ("queued", "running"))
+                lines.append(f"- Downloads: {active_cnt} ativo(s)/fila, {done_cnt} concluído(s) recente(s)")
+
+        edition = find_latest_sunday_edition(self._sunday_dir)
+        buttons: list[list[dict[str, str]]] = []
+        if edition is not None:
+            stem = edition["stem"]
+            lines.append(f"📰 Sunday Edition pronta: {stem}")
+            row: list[dict[str, str]] = []
+            if edition["epub"] is not None:
+                row.append({"text": "📖 EPUB", "callback_data": f"sunday:epub:{stem}"})
+            if edition["pdf"] is not None:
+                row.append({"text": "📄 PDF", "callback_data": f"sunday:pdf:{stem}"})
+            if row:
+                buttons.append(row)
+        else:
+            lines.append("📰 Sunday Edition: nenhuma edição .done encontrada")
+
+        markup = {"inline_keyboard": buttons} if buttons else None
+        return ("\n".join(lines), markup)
 
     def cmd_status(self) -> str:
         timeout = self._config.local_probe_timeout_seconds

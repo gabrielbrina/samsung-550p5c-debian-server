@@ -15,6 +15,7 @@ python3 -m py_compile \
     "${STACK_DIR}/downloads.py" \
     "${STACK_DIR}/commands.py" \
     "${STACK_DIR}/send_alert.py" \
+    "${STACK_DIR}/send_digest.py" \
     "${STACK_DIR}/bot.py" \
     "${STACK_DIR}"/tests/test_*.py
 
@@ -37,6 +38,8 @@ if command -v systemd-analyze >/dev/null 2>&1; then
     trap 'rm -rf "${tmp_dir}"' EXIT
     cp "${STACK_DIR}/systemd/brina-telegram-bot.service" "${tmp_dir}/"
     cp "${STACK_DIR}/systemd/brina-alert@.service" "${tmp_dir}/"
+    cp "${STACK_DIR}/systemd/brina-daily-digest.service" "${tmp_dir}/"
+    cp "${STACK_DIR}/systemd/brina-daily-digest.timer" "${tmp_dir}/"
     mkdir -p "${tmp_dir}/samsung-backup.service.d"
     cp "${STACK_DIR}/systemd/samsung-backup.service.d/30-brina-telegram.conf" "${tmp_dir}/samsung-backup.service.d/"
     if [[ -f "${REPO_ROOT}/systemd/samsung-backup.service" ]]; then
@@ -44,7 +47,9 @@ if command -v systemd-analyze >/dev/null 2>&1; then
     fi
     SYSTEMD_UNIT_PATH="${tmp_dir}" systemd-analyze verify \
         "${tmp_dir}/brina-telegram-bot.service" \
-        "${tmp_dir}/brina-alert@.service" || true
+        "${tmp_dir}/brina-alert@.service" \
+        "${tmp_dir}/brina-daily-digest.service" \
+        "${tmp_dir}/brina-daily-digest.timer" || true
     # Check drop-in parses cleanly alongside samsung-backup.service
     if [[ -f "${tmp_dir}/samsung-backup.service" ]]; then
         grep -q '^OnFailure=brina-alert@backup-failed.service$' "${tmp_dir}/samsung-backup.service.d/30-brina-telegram.conf"

@@ -14,6 +14,8 @@ TELEGRAM_HOST = "api.telegram.org"
 MAX_RESPONSE_BYTES = 1_048_576
 MAX_MESSAGE_LENGTH = 4000
 MAX_VIDEO_UPLOAD_BYTES = 45 * 1024 * 1024
+MAX_DOCUMENT_UPLOAD_BYTES = 49 * 1024 * 1024
+UPLOAD_CHUNK_BYTES = 65536
 
 _FORBIDDEN_MESSAGE_KEYS = frozenset(
     {
@@ -51,6 +53,63 @@ class AuthorizedMessage:
     chat_id: int
     from_id: int
     text: str
+
+
+@dataclass(frozen=True)
+class AuthorizedCallback:
+    update_id: int
+    callback_query_id: str
+    chat_id: int
+    from_id: int
+    message_id: int
+    data: str
+
+
+def authorize_callback_query(update: Any, allowed_chat_id: int) -> AuthorizedCallback | None:
+    """Strictly validate a Telegram callback_query update (fail-closed)."""
+    if not isinstance(update, dict):
+        return None
+    update_id = update.get("update_id")
+    if type(update_id) is not int:
+        return None
+
+    cb = update.get("callback_query")
+    if not isinstance(cb, dict):
+        return None
+    cb_id = cb.get("id")
+    data = cb.get("data")
+    if not isinstance(cb_id, str) or not cb_id.strip():
+        return None
+    if not isinstance(data, str) or not data.strip() or len(data) > 64:
+        return None
+
+    sender = cb.get("from")
+    message = cb.get("message")
+    if not isinstance(sender, dict) or not isinstance(message, dict):
+        return None
+    chat = message.get("chat")
+    message_id = message.get("message_id")
+    if not isinstance(chat, dict) or type(message_id) is not int:
+        return None
+    if chat.get("type") != "private":
+        return None
+    chat_id = chat.get("id")
+    from_id = sender.get("id")
+    if type(chat_id) is not int or type(from_id) is not int:
+        return None
+    if sender.get("is_bot") is not False:
+        return None
+    if chat_id != allowed_chat_id or from_id != allowed_chat_id:
+        return None
+
+    return AuthorizedCallback(
+        update_id=update_id,
+        callback_query_id=cb_id,
+        chat_id=chat_id,
+        from_id=from_id,
+        message_id=message_id,
+        data=data.strip(),
+    )
 
 
 def authorize_update(update: Any, allowed_chat_id: int) -> AuthorizedMessage | None:
@@ -183,7 +242,7 @@ class TelegramClient:
         payload: dict[str, Any] = {
             "timeout": int(timeout),
             "limit": int(limit),
-            "allowed_updates": ["message"],
+            "allowed_updates": ["message", "callback_query"],
         }
         if offset > 0:
             payload["offset"] = int(offset)
@@ -192,50 +251,88 @@ class TelegramClient:
             raise TelegramAPIError("getUpdates returned non-list result")
         return result
 
-    def send_message(self, chat_id: int, text: str) -> None:
-        for chunk in split_telegram_text(text):
-            self._call(
-                "sendMessage",
-                {
-                    "chat_id": int(chat_id),
-                    "text": chunk,
-                    "disable_web_page_preview": True,
-                },
-            )
+    def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> int | None:
+        chunks = split_telegram_text(text)
+        last_message_id: int | None = None
+        for idx, chunk in enumerate(chunks):
+            payload: dict[str, Any] = {
+                "chat_id": int(chat_id),
+                "text": chunk,
+                "disable_web_page_preview": True,
+            }
+            if reply_markup is not None and idx == len(chunks) - 1:
+                payload["reply_markup"] = reply_markup
+            res = self._call("sendMessage", payload)
+            if isinstance(res, dict) and type(res.get("message_id")) is int:
+                last_message_id = res["message_id"]
+        return last_message_id
 
-    def send_video(self, chat_id: int, video_path: Path, caption: str = "", *, timeout: int = 120) -> None:
-        """Upload a local MP4 file (<= 45 MiB) via Telegram sendVideo using stdlib only."""
-        size = video_path.stat().st_size
-        if size <= 0 or size > MAX_VIDEO_UPLOAD_BYTES:
-            raise TelegramAPIError(f"Video size {size} out of upload bounds")
-        video_bytes = video_path.read_bytes()
-        safe_name = video_path.name.replace('"', "_").replace("\r", "").replace("\n", "")
+    def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "chat_id": int(chat_id),
+            "message_id": int(message_id),
+            "text": text[:MAX_MESSAGE_LENGTH],
+            "disable_web_page_preview": True,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        self._call("editMessageText", payload)
+
+    def answer_callback_query(self, callback_query_id: str, text: str = "") -> None:
+        payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text[:200]
+        self._call("answerCallbackQuery", payload)
+
+    def _send_multipart_file(
+        self,
+        method: str,
+        file_field: str,
+        file_path: Path,
+        content_type: str,
+        fields: dict[str, str],
+        *,
+        max_bytes: int,
+        timeout: int = 120,
+    ) -> None:
+        """Stream a local file as multipart/form-data in 64 KiB chunks (constant RAM)."""
+        size = file_path.stat().st_size
+        if size <= 0 or size > max_bytes:
+            raise TelegramAPIError(f"File size {size} out of upload bounds for {method}")
+
+        safe_name = file_path.name.replace('"', "_").replace("\r", "").replace("\n", "")
         boundary = f"----BrinaBot{secrets.token_hex(12)}"
 
-        parts: list[bytes] = []
-
-        def _add_field(name: str, value: str) -> None:
-            parts.append(
+        head_parts: list[bytes] = []
+        for name, value in fields.items():
+            head_parts.append(
                 f"--{boundary}\r\n"
                 f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
                 f"{value}\r\n".encode("utf-8")
             )
-
-        _add_field("chat_id", str(int(chat_id)))
-        _add_field("supports_streaming", "true")
-        if caption:
-            _add_field("caption", caption[:1000])
-
-        parts.append(
+        head_parts.append(
             f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="video"; filename="{safe_name}"\r\n'
-            f"Content-Type: video/mp4\r\n\r\n".encode("utf-8")
+            f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_name}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
         )
-        parts.append(video_bytes)
-        parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
-        body = b"".join(parts)
+        prefix = b"".join(head_parts)
+        suffix = f"\r\n--{boundary}--\r\n".encode("utf-8")
+        content_length = len(prefix) + size + len(suffix)
 
-        path = f"/bot{self._token}/sendVideo"
+        path = f"/bot{self._token}/{method}"
         conn = http.client.HTTPSConnection(
             TELEGRAM_HOST,
             443,
@@ -243,30 +340,70 @@ class TelegramClient:
             context=self._ssl_ctx,
         )
         try:
-            conn.request(
-                "POST",
-                path,
-                body=body,
-                headers={
-                    "Content-Type": f"multipart/form-data; boundary={boundary}",
-                    "Accept": "application/json",
-                },
-            )
+            conn.putrequest("POST", path)
+            conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+            conn.putheader("Content-Length", str(content_length))
+            conn.putheader("Accept", "application/json")
+            conn.endheaders()
+
+            conn.send(prefix)
+            with file_path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    conn.send(chunk)
+            conn.send(suffix)
+
             resp = conn.getresponse()
             raw = resp.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
-                raise TelegramAPIError("Telegram response too large for sendVideo")
+                raise TelegramAPIError(f"Telegram response too large for {method}")
         except (OSError, http.client.HTTPException) as exc:
-            raise TelegramAPIError(f"Telegram transport error on sendVideo: {type(exc).__name__}") from None
+            raise TelegramAPIError(f"Telegram transport error on {method}: {type(exc).__name__}") from None
         finally:
             conn.close()
 
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise TelegramAPIError("Invalid JSON from Telegram on sendVideo") from exc
+            raise TelegramAPIError(f"Invalid JSON from Telegram on {method}") from exc
 
         if not isinstance(data, dict) or data.get("ok") is not True:
             code = data.get("error_code") if isinstance(data, dict) else resp.status
             desc = data.get("description", "unknown error") if isinstance(data, dict) else "non-object response"
-            raise TelegramAPIError(f"Telegram API error on sendVideo (code={code}): {desc}")
+            raise TelegramAPIError(f"Telegram API error on {method} (code={code}): {desc}")
+
+    def send_video(self, chat_id: int, video_path: Path, caption: str = "", *, timeout: int = 120) -> None:
+        """Stream a local MP4 file (<= 45 MiB) via Telegram sendVideo."""
+        fields = {"chat_id": str(int(chat_id)), "supports_streaming": "true"}
+        if caption:
+            fields["caption"] = caption[:1000]
+        self._send_multipart_file(
+            "sendVideo",
+            "video",
+            video_path,
+            "video/mp4",
+            fields,
+            max_bytes=MAX_VIDEO_UPLOAD_BYTES,
+            timeout=timeout,
+        )
+
+    def send_document(self, chat_id: int, doc_path: Path, caption: str = "", *, timeout: int = 120) -> None:
+        """Stream a local file (<= 49 MiB) via Telegram sendDocument."""
+        ext = doc_path.suffix.lower()
+        ctype = "application/pdf" if ext == ".pdf" else (
+            "application/epub+zip" if ext == ".epub" else "application/octet-stream"
+        )
+        fields = {"chat_id": str(int(chat_id))}
+        if caption:
+            fields["caption"] = caption[:1000]
+        self._send_multipart_file(
+            "sendDocument",
+            "document",
+            doc_path,
+            ctype,
+            fields,
+            max_bytes=MAX_DOCUMENT_UPLOAD_BYTES,
+            timeout=timeout,
+        )
