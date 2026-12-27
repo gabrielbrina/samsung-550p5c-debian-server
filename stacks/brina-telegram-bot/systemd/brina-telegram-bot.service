@@ -12,6 +12,7 @@ Group=brina-telegram
 SupplementaryGroups=media brina-sunday
 UMask=0077
 WorkingDirectory=/opt/brina-telegram-bot
+Environment=HOME=/var/lib/brina-telegram-bot
 EnvironmentFile=/etc/default/brina-telegram-bot
 LoadCredential=telegram.token:/etc/brina-telegram-bot/telegram.token
 LoadCredential=opencode.key:/etc/brina-telegram-bot/opencode.key
