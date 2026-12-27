@@ -143,6 +143,16 @@ class TestTelegramAuth(unittest.TestCase):
             self.assertIn(payload, body)
             self.assertGreaterEqual(len(sent_chunks), 5)  # prefix + 3 data chunks + suffix
 
+    def test_set_my_commands_calls_api(self) -> None:
+        client = TelegramClient("dummy-token")
+        cmds = [{"command": "painel", "description": "Painel interativo"}]
+        with patch.object(client, "_call", return_value=True) as mock_call:
+            self.assertTrue(client.set_my_commands(cmds))
+            mock_call.assert_called_once_with("setMyCommands", {"commands": cmds})
+
+        with patch.object(client, "_call", return_value=False):
+            self.assertFalse(client.set_my_commands(cmds))
+
 
 if __name__ == "__main__":
     unittest.main()

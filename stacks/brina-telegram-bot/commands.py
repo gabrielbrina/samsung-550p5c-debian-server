@@ -100,26 +100,52 @@ HELP_TEXT = (
 )
 
 
+BOT_COMMANDS: list[dict[str, str]] = [
+    {"command": "painel", "description": "Painel interativo com botões"},
+    {"command": "hoje", "description": "Resumo diário, garantias e Sunday Edition"},
+    {"command": "saude", "description": "CPU, SMART e frescor do watchdog"},
+    {"command": "disco", "description": "SSD, HDD (/srv/dados) e espaço livre"},
+    {"command": "backup", "description": "Status do backup pCloud e BrinaBooks"},
+    {"command": "fila", "description": "Downloads ativos e recentes"},
+    {"command": "curso", "description": "Baixar links t.me/c/... em pasta de curso"},
+    {"command": "cinema", "description": "Roleta BRINAFLIX (3 filmes)"},
+    {"command": "rota", "description": "Diagnóstico Tailscale (Direct vs DERP)"},
+    {"command": "livros", "description": "BrinaBooks, BookOrbit e snapshot diário"},
+    {"command": "nota", "description": "Nota rápida no SilverBullet"},
+    {"command": "salvar", "description": "Salvar link no Readeck"},
+    {"command": "gasto", "description": "Registrar gasto no ezBookkeeping"},
+    {"command": "go", "description": "Perguntar ao OpenCode Go"},
+    {"command": "status", "description": "Serviços essenciais e endpoints locais"},
+    {"command": "help", "description": "Ajuda e lista de comandos"},
+]
+
+PANEL_MARKUP: dict[str, Any] = {
+    "inline_keyboard": [
+        [
+            {"text": "🩺 Saúde", "callback_data": "panel:saude"},
+            {"text": "💾 Disco", "callback_data": "panel:disco"},
+            {"text": "☁️ Backup", "callback_data": "panel:backup"},
+        ],
+        [
+            {"text": "📥 Fila", "callback_data": "panel:fila"},
+            {"text": "🎬 Cinema", "callback_data": "panel:cinema"},
+            {"text": "📚 Livros", "callback_data": "panel:livros"},
+        ],
+        [
+            {"text": "☀️ Hoje", "callback_data": "panel:hoje"},
+            {"text": "🗺️ Rota", "callback_data": "panel:rota"},
+            {"text": "🔄 Atualizar", "callback_data": "panel:home"},
+        ],
+        [
+            {"text": "🏠 BRINA Home", "url": "https://home.gabrielbrina.com.br/"},
+            {"text": "📁 Arquivos", "url": "https://files.home.gabrielbrina.com.br/"},
+        ],
+    ]
+}
+
+
 def build_panel_keyboard() -> dict[str, Any]:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "🩺 Saúde", "callback_data": "panel:saude"},
-                {"text": "📥 Fila", "callback_data": "panel:fila"},
-            ],
-            [
-                {"text": "📚 Livros", "callback_data": "panel:livros"},
-                {"text": "🎬 Cinema", "callback_data": "panel:cinema"},
-            ],
-            [
-                {"text": "☀️ Hoje", "callback_data": "panel:hoje"},
-                {"text": "🗺️ Rota", "callback_data": "panel:rota"},
-            ],
-            [
-                {"text": "🔄 Atualizar", "callback_data": "panel:main"},
-            ],
-        ]
-    }
+    return {"inline_keyboard": [list(row) for row in PANEL_MARKUP["inline_keyboard"]]}
 
 
 def find_latest_sunday_edition(directory: Path = SUNDAY_EDITION_DIR) -> dict[str, Any] | None:
@@ -910,6 +936,10 @@ class CommandHandler:
     def render_panel_view(self, view: str) -> tuple[str, dict[str, Any]]:
         if view == "saude":
             return (self.cmd_saude(), build_panel_keyboard())
+        if view == "disco":
+            return (self.cmd_disco(), build_panel_keyboard())
+        if view == "backup":
+            return (self.cmd_backup(), build_panel_keyboard())
         if view == "livros":
             return (self.cmd_livros(), build_panel_keyboard())
         if view == "cinema":

@@ -297,6 +297,11 @@ class TelegramClient:
             payload["text"] = text[:200]
         self._call("answerCallbackQuery", payload)
 
+    def set_my_commands(self, commands: list[dict[str, str]]) -> bool:
+        """Register the bot's native Telegram '/' command menu."""
+        result = self._call("setMyCommands", {"commands": commands})
+        return bool(result)
+
     def _send_multipart_file(
         self,
         method: str,

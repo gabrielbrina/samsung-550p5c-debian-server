@@ -8,7 +8,7 @@ import signal
 import sys
 import time
 
-from commands import CommandHandler, resolve_sunday_edition_file
+from commands import BOT_COMMANDS, CommandHandler, resolve_sunday_edition_file
 from config import Config, ConfigError
 from downloads import DownloadInbox, build_copyparty_url, extract_telegram_urls, parse_course_command
 from opencode_go import OpenCodeGoClient
@@ -134,6 +134,11 @@ def run_bot(config: Config) -> int:
     telegram = TelegramClient(config.telegram_token, timeout=config.http_timeout_seconds)
     # Fail closed if an active webhook exists on the bot token.
     telegram.assert_no_webhook()
+
+    try:
+        telegram.set_my_commands(BOT_COMMANDS)
+    except TelegramAPIError as exc:
+        logging.warning("Failed to register Telegram bot commands: %s", exc)
 
     opencode = OpenCodeGoClient(config, state) if config.opencode_enabled else None
     handler = CommandHandler(config, opencode, state=state)

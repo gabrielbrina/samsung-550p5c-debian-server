@@ -10,11 +10,13 @@ import tempfile
 import unittest
 
 from commands import (
+    BOT_COMMANDS,
     BRINAFLIX_URL,
     EZBOOKKEEPING_SETUP_HINT,
     EZBOOKKEEPING_URL,
     HELP_TEXT,
     HOMEBOX_URL,
+    PANEL_MARKUP,
     READECK_SETUP_HINT,
     READECK_URL,
     SILVERBULLET_URL,
@@ -168,8 +170,50 @@ class TestCommands(unittest.TestCase):
             self.assertIn("Painel BRINA", painel_txt)
             self.assertIn("Downloads ativos/na fila: 1", painel_txt)
             self.assertEqual(len(painel_kb["inline_keyboard"]), 4)
-            all_cbs = [btn["callback_data"] for row in painel_kb["inline_keyboard"] for btn in row]
-            self.assertIn("panel:rota", all_cbs)
+            all_cbs = [
+                btn["callback_data"]
+                for row in painel_kb["inline_keyboard"]
+                for btn in row
+                if "callback_data" in btn
+            ]
+            for expected_cb in (
+                "panel:saude",
+                "panel:disco",
+                "panel:backup",
+                "panel:fila",
+                "panel:cinema",
+                "panel:livros",
+                "panel:hoje",
+                "panel:rota",
+                "panel:home",
+            ):
+                self.assertIn(expected_cb, all_cbs)
+            all_urls = [
+                btn["url"]
+                for row in painel_kb["inline_keyboard"]
+                for btn in row
+                if "url" in btn
+            ]
+            self.assertEqual(
+                all_urls,
+                [
+                    "https://home.gabrielbrina.com.br/",
+                    "https://files.home.gabrielbrina.com.br/",
+                ],
+            )
+            self.assertEqual(painel_kb, PANEL_MARKUP)
+
+            disco_txt, disco_kb = h.render_panel_view("disco")
+            self.assertIn("Discos:", disco_txt)
+            self.assertEqual(disco_kb, PANEL_MARKUP)
+
+            backup_txt, backup_kb = h.render_panel_view("backup")
+            self.assertIn("Backup pCloud:", backup_txt)
+            self.assertEqual(backup_kb, PANEL_MARKUP)
+
+            home_txt, home_kb = h.render_panel_view("home")
+            self.assertIn("Painel BRINA", home_txt)
+            self.assertEqual(home_kb, PANEL_MARKUP)
 
             fila_txt, fila_kb = h.cmd_fila()
             self.assertIn(f"#{jid}", fila_txt)
@@ -376,6 +420,31 @@ class TestCommands(unittest.TestCase):
         self.assertIn("/nota", HELP_TEXT)
         self.assertIn("/salvar", HELP_TEXT)
         self.assertIn("/gasto", HELP_TEXT)
+
+    def test_bot_commands_menu_valid(self) -> None:
+        expected = [
+            "painel",
+            "hoje",
+            "saude",
+            "disco",
+            "backup",
+            "fila",
+            "curso",
+            "cinema",
+            "rota",
+            "livros",
+            "nota",
+            "salvar",
+            "gasto",
+            "go",
+            "status",
+            "help",
+        ]
+        self.assertEqual([c["command"] for c in BOT_COMMANDS], expected)
+        for item in BOT_COMMANDS:
+            desc = item["description"]
+            self.assertTrue(desc.strip())
+            self.assertLessEqual(len(desc), 60, msg=f"description too long for /{item['command']}")
 
     def test_nota_silverbullet_capture_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
