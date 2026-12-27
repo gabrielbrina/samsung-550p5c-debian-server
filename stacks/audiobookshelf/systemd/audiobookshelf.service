@@ -1,0 +1,25 @@
+[Unit]
+Description=Audiobookshelf (BRINAAUDIO) - Audiolivros e podcasts via loopback
+Documentation=file:///opt/audiobookshelf/docker-compose.yml
+Requires=docker.service
+PartOf=docker.service
+After=docker.service network-online.target srv-dados.mount
+Wants=network-online.target
+RequiresMountsFor=/srv/dados
+AssertPathIsMountPoint=/srv/dados
+BindsTo=srv-dados.mount
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/audiobookshelf
+EnvironmentFile=/etc/default/audiobookshelf
+ExecStartPre=/usr/local/sbin/audiobookshelf-preflight.sh
+ExecStart=/usr/bin/docker compose --env-file /etc/default/audiobookshelf -f /opt/audiobookshelf/docker-compose.yml up --remove-orphans --abort-on-container-exit
+ExecStop=/usr/bin/docker compose --env-file /etc/default/audiobookshelf -f /opt/audiobookshelf/docker-compose.yml down --timeout 45
+Restart=on-failure
+RestartSec=30s
+TimeoutStartSec=120
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

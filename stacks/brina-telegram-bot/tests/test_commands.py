@@ -16,18 +16,26 @@ from commands import (
     EZBOOKKEEPING_URL,
     HELP_TEXT,
     HOMEBOX_URL,
+    JELLYFIN_SETUP_HINT,
     PANEL_MARKUP,
     READECK_SETUP_HINT,
     READECK_URL,
     SILVERBULLET_URL,
     CommandHandler,
     append_silverbullet_note,
+    extract_recent_cues,
     find_latest_sunday_edition,
+    find_matching_srt,
     format_brl_cents,
+    format_media_title,
     format_tailscale_route_report,
+    format_timestamp_mmss,
     load_health_snapshot,
     parse_brl_expense,
     parse_cinema_max_minutes,
+    parse_srt_cues,
+    parse_srt_text,
+    pick_active_jellyfin_session,
     query_homebox_warranties,
     resolve_sunday_edition_file,
     sample_local_movies,
@@ -169,7 +177,7 @@ class TestCommands(unittest.TestCase):
             painel_txt, painel_kb = h.cmd_painel()
             self.assertIn("Painel BRINA", painel_txt)
             self.assertIn("Downloads ativos/na fila: 1", painel_txt)
-            self.assertEqual(len(painel_kb["inline_keyboard"]), 4)
+            self.assertEqual(len(painel_kb["inline_keyboard"]), 5)
             all_cbs = [
                 btn["callback_data"]
                 for row in painel_kb["inline_keyboard"]
@@ -182,6 +190,7 @@ class TestCommands(unittest.TestCase):
                 "panel:backup",
                 "panel:fila",
                 "panel:cinema",
+                "panel:sussurro",
                 "panel:livros",
                 "panel:hoje",
                 "panel:rota",
@@ -418,6 +427,7 @@ class TestCommands(unittest.TestCase):
 
     def test_help_text_lists_glue_commands(self) -> None:
         self.assertIn("/nota", HELP_TEXT)
+        self.assertIn("/sussurro", HELP_TEXT)
         self.assertIn("/salvar", HELP_TEXT)
         self.assertIn("/gasto", HELP_TEXT)
         self.assertIn("/deszipar", HELP_TEXT)
@@ -462,6 +472,7 @@ class TestCommands(unittest.TestCase):
             "continuar",
             "enviar",
             "cinema",
+            "sussurro",
             "rota",
             "livros",
             "nota",
@@ -779,6 +790,208 @@ class TestCommands(unittest.TestCase):
             jobs = store.list_download_jobs(limit=5)
             self.assertEqual(len(jobs), 1)
             self.assertTrue(str(jobs[0]["dest"]).endswith("midia/cursos/Go Completo"))
+
+    def test_sussurro_srt_parsing_and_recent_cues(self) -> None:
+        srt_text = (
+            "\ufeff1\n"
+            "00:00:05,000 --> 00:00:08,000\n"
+            "<i>Primeira</i> fala.\n\n"
+            "2\n"
+            "00:00:12,500 --> 00:00:15,000\n"
+            "<b>Segunda</b>\n"
+            "em duas linhas!\n\n"
+            "3\n"
+            "00:00:20,000 --> 00:00:23,000\n"
+            "{\\an8}<font color=\"#ffff00\">Terceira</font> fala.\n\n"
+            "4\n"
+            "00:00:30,000 --> 00:00:33,000\n"
+            "Quarta fala.\n\n"
+            "5\n"
+            "00:00:40,000 --> 00:00:42,000\n"
+            "Quinta fala.\n\n"
+            "6\n"
+            "00:00:42,000 --> 00:00:45,000\n"
+            "Futura demais.\n"
+        )
+        cues = parse_srt_text(srt_text)
+        self.assertEqual(len(cues), 6)
+        self.assertEqual(cues[0][2], "Primeira fala.")
+        self.assertEqual(cues[1][2], "Segunda em duas linhas!")
+        self.assertEqual(cues[2][2], "Terceira fala.")
+
+        # pos_sec = 40.5 -> cutoff = 41.5 -> cues 1..5 eligible -> last 4 are cues 2..5
+        recent = extract_recent_cues(cues, 40.5, limit=4)
+        self.assertEqual(
+            [c[2] for c in recent],
+            ["Segunda em duas linhas!", "Terceira fala.", "Quarta fala.", "Quinta fala."],
+        )
+
+        # Latin-1 fallback from disk
+        with tempfile.TemporaryDirectory() as tmp:
+            srt_file = Path(tmp) / "filme.pt-BR.srt"
+            srt_file.write_bytes(
+                "1\n00:01:02,000 --> 00:01:05,000\nNão há coração sem ação.\n".encode("latin-1")
+            )
+            disk_cues = parse_srt_cues(srt_file)
+            self.assertEqual(len(disk_cues), 1)
+            self.assertEqual(disk_cues[0][2], "Não há coração sem ação.")
+
+        self.assertEqual(format_timestamp_mmss(65), "01:05")
+        self.assertEqual(format_timestamp_mmss(3723), "01:02:03")
+
+    def test_sussurro_subtitle_preference_and_traversal_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media_root = root / "midia"
+            movie_dir = media_root / "filmes" / "Duna"
+            movie_dir.mkdir(parents=True)
+            mkv = movie_dir / "Duna.mkv"
+            mkv.write_bytes(b"")
+
+            # Create lower-priority subs first, then higher-priority subs
+            (movie_dir / "Duna.srt").write_text("base", encoding="utf-8")
+            self.assertEqual(find_matching_srt(str(mkv), media_root=media_root).name, "Duna.srt")
+            (movie_dir / "Duna.en.srt").write_text("en", encoding="utf-8")
+            self.assertEqual(find_matching_srt(str(mkv), media_root=media_root).name, "Duna.en.srt")
+            (movie_dir / "Duna.pt.srt").write_text("pt", encoding="utf-8")
+            self.assertEqual(find_matching_srt(str(mkv), media_root=media_root).name, "Duna.pt.srt")
+            (movie_dir / "Duna.pt-PT.srt").write_text("pt-PT", encoding="utf-8")
+            self.assertEqual(find_matching_srt(str(mkv), media_root=media_root).name, "Duna.pt-PT.srt")
+            (movie_dir / "Duna.pt-BR.srt").write_text("pt-BR", encoding="utf-8")
+            self.assertEqual(find_matching_srt(str(mkv), media_root=media_root).name, "Duna.pt-BR.srt")
+
+            # Reject path traversal, relative paths, and outside media_root
+            outside = root / "secret"
+            outside.mkdir()
+            outside_mkv = outside / "secret.mkv"
+            outside_mkv.write_bytes(b"")
+            (outside / "secret.pt-BR.srt").write_text("nope", encoding="utf-8")
+
+            self.assertIsNone(find_matching_srt(str(outside_mkv), media_root=media_root))
+            self.assertIsNone(
+                find_matching_srt(f"{media_root}/filmes/../../secret/secret.mkv", media_root=media_root)
+            )
+            self.assertIsNone(find_matching_srt("filmes/Duna/Duna.mkv", media_root=media_root))
+
+            # Reject symlinked .srt pointing outside media_root
+            sym_dir = media_root / "filmes" / "Sym"
+            sym_dir.mkdir(parents=True)
+            sym_mkv = sym_dir / "Sym.mkv"
+            sym_mkv.write_bytes(b"")
+            (sym_dir / "Sym.pt-BR.srt").symlink_to(outside / "secret.pt-BR.srt")
+            self.assertIsNone(find_matching_srt(str(sym_mkv), media_root=media_root))
+
+    def test_sussurro_command_flows_and_refresh_callback(self) -> None:
+        # 1. Missing JELLYFIN_API_KEY
+        h_no_key = CommandHandler(
+            _make_config(FIXTURES / "watchdog-ok.json", jellyfin_api_key=""),
+            clock=lambda: NOW_TS,
+        )
+        txt_no_key, kb_no_key = h_no_key.handle_with_markup("/sussurro")
+        self.assertEqual(txt_no_key, JELLYFIN_SETUP_HINT)
+        self.assertIn("https://flix.home.gabrielbrina.com.br/", txt_no_key)
+        self.assertIn("/etc/default/brina-telegram-bot", txt_no_key)
+        self.assertIsNone(kb_no_key)
+
+        # 2. No active session
+        h_idle = CommandHandler(
+            _make_config(FIXTURES / "watchdog-ok.json", jellyfin_api_key="dummy-key"),
+            jellyfin_sessions=lambda _key, _timeout: [{"Id": "idle-1"}],
+            clock=lambda: NOW_TS,
+        )
+        txt_idle, kb_idle = h_idle.handle_with_markup("/sussurro")
+        self.assertIn("nenhuma reprodução ativa", txt_idle.lower())
+        self.assertEqual(kb_idle["inline_keyboard"][0][0]["callback_data"], "sussurro:refresh")
+
+        # 3. Active session -> picks playing over paused, converts PositionTicks, last 4 cues
+        with tempfile.TemporaryDirectory() as tmp:
+            media_root = Path(tmp) / "midia"
+            ep_dir = media_root / "series" / "Severance"
+            ep_dir.mkdir(parents=True)
+            ep_mkv = ep_dir / "S01E02.mkv"
+            ep_mkv.write_bytes(b"")
+            (ep_dir / "S01E02.pt-BR.srt").write_text(
+                "1\n00:00:10,000 --> 00:00:12,000\nFala um\n\n"
+                "2\n00:00:20,000 --> 00:00:22,000\n<i>Fala dois</i>\n\n"
+                "3\n00:00:30,000 --> 00:00:32,000\nFala três\n\n"
+                "4\n00:00:40,000 --> 00:00:42,000\n<b>Fala quatro</b>\n\n"
+                "5\n00:00:50,000 --> 00:00:52,000\nFala cinco\n\n"
+                "6\n00:01:05,000 --> 00:01:07,000\nAinda não dita\n",
+                encoding="utf-8",
+            )
+            sessions = [
+                {
+                    "NowPlayingItem": {"Name": "Pausado", "Path": str(ep_mkv)},
+                    "PlayState": {"PositionTicks": 100_000_000, "IsPaused": True},
+                },
+                {
+                    "NowPlayingItem": {
+                        "SeriesName": "Severance",
+                        "ParentIndexNumber": 1,
+                        "IndexNumber": 2,
+                        "Name": "Half Loop",
+                        "Path": str(ep_mkv),
+                    },
+                    "PlayState": {"PositionTicks": 520_000_000, "IsPaused": False},
+                },
+            ]
+            picked = pick_active_jellyfin_session(sessions)
+            self.assertIsNotNone(picked)
+            assert picked is not None
+            self.assertEqual(format_media_title(picked["NowPlayingItem"]), "Severance — S01E02 Half Loop")
+
+            h_ok = CommandHandler(
+                _make_config(FIXTURES / "watchdog-ok.json", jellyfin_api_key="dummy-key"),
+                media_root=media_root,
+                jellyfin_sessions=lambda _key, _timeout: sessions,
+                clock=lambda: NOW_TS,
+            )
+            txt_ok, kb_ok = h_ok.handle_with_markup("/sussurro")
+            self.assertIn("Severance — S01E02 Half Loop", txt_ok)
+            self.assertIn("00:52", txt_ok)
+            self.assertIn("S01E02.pt-BR.srt", txt_ok)
+            self.assertNotIn("Fala um", txt_ok)
+            self.assertIn("[00:20] Fala dois", txt_ok)
+            self.assertIn("[00:30] Fala três", txt_ok)
+            self.assertIn("[00:40] Fala quatro", txt_ok)
+            self.assertIn("[00:50] Fala cinco", txt_ok)
+            self.assertNotIn("Ainda não dita", txt_ok)
+            self.assertEqual(kb_ok["inline_keyboard"][0][0]["callback_data"], "sussurro:refresh")
+            self.assertEqual(kb_ok["inline_keyboard"][0][0]["text"], "🔄 Atualizar falas")
+
+            # Panel view includes Sussurro refresh button + panel keyboard
+            p_txt, p_kb = h_ok.render_panel_view("sussurro")
+            self.assertIn("Severance — S01E02 Half Loop", p_txt)
+            self.assertEqual(p_kb["inline_keyboard"][0][0]["callback_data"], "sussurro:refresh")
+
+            # Callback handler in bot.py
+            from bot import _handle_callback
+
+            answered: list[tuple[str, str]] = []
+            edited: list[tuple[int, int, str, dict | None]] = []
+
+            class FakeTelegram:
+                def answer_callback_query(self, cb_id: str, text: str = "") -> None:
+                    answered.append((cb_id, text))
+
+                def edit_message_text(
+                    self, chat_id: int, msg_id: int, text: str, reply_markup: dict | None = None
+                ) -> None:
+                    edited.append((chat_id, msg_id, text, reply_markup))
+
+            _handle_callback(
+                "sussurro:refresh",
+                123456789,
+                42,
+                "cb-1",
+                handler=h_ok,
+                inbox=None,  # type: ignore[arg-type]
+                telegram=FakeTelegram(),  # type: ignore[arg-type]
+            )
+            self.assertEqual(len(answered), 1)
+            self.assertEqual(len(edited), 1)
+            self.assertIn("Severance — S01E02 Half Loop", edited[0][2])
+            self.assertEqual(edited[0][3]["inline_keyboard"][0][0]["callback_data"], "sussurro:refresh")
 
 
 if __name__ == "__main__":

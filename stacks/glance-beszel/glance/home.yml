@@ -34,6 +34,8 @@
                   url: https://read.home.gabrielbrina.com.br
                 - title: Jellyfin
                   url: https://flix.home.gabrielbrina.com.br
+                - title: Audiobookshelf (BRINAAUDIO)
+                  url: https://audio.home.gabrielbrina.com.br
                 - title: Readeck
                   url: https://save.home.gabrielbrina.com.br
                 - title: SilverBullet
@@ -50,6 +52,8 @@
                   url: https://pdf.home.gabrielbrina.com.br
                 - title: ezBookkeeping
                   url: https://money.home.gabrielbrina.com.br
+                - title: Fantasma (AR)
+                  url: https://ghost.home.gabrielbrina.com.br
 
         - type: bookmarks
           title: Infraestrutura

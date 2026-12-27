@@ -46,6 +46,12 @@ services:
         target: /config
         bind:
           create_host_path: false
+      - type: bind
+        source: /srv/local/fantasma
+        target: /srv/local/fantasma
+        read_only: true
+        bind:
+          create_host_path: false
     logging:
       driver: local
       options:

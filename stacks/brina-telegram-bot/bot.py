@@ -142,6 +142,12 @@ def _handle_callback(
         telegram.edit_message_text(chat_id, message_id, text, reply_markup=markup)
         return
 
+    if cb_data == "sussurro:refresh":
+        text, markup = handler.cmd_sussurro()
+        telegram.answer_callback_query(callback_query_id, "Falas atualizadas!")
+        telegram.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+        return
+
     if cb_data.startswith("sunday:"):
         parts = cb_data.split(":", 2)
         if len(parts) == 3:

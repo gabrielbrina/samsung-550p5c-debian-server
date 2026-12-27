@@ -81,6 +81,17 @@ home.gabrielbrina.com.br, *.home.gabrielbrina.com.br {
 		reverse_proxy 127.0.0.1:8184
 	}
 
+	@audio host audio.home.gabrielbrina.com.br
+	handle @audio {
+		reverse_proxy 127.0.0.1:13378
+	}
+
+	@ghost host ghost.home.gabrielbrina.com.br
+	handle @ghost {
+		root * /srv/local/fantasma
+		file_server
+	}
+
 	handle {
 		respond 404
 	}

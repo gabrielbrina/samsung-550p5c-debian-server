@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090b10">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="description" content="Memória visual das suas coisas: sobreponha fotos de referência à câmera ao vivo. 100% local no seu dispositivo.">
+  <title>Fantasma — Memória visual</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23090b10'/%3E%3Cpath d='M32 13c-9 0-16 7-16 16v20c0 1.4 1.7 2 2.8 1l4.2-3.8 4.2 3.8c.8.7 2 .7 2.8 0l2-1.8 2 1.8c.8.7 2 .7 2.8 0l4.2-3.8 4.2 3.8c1.1 1 2.8.4 2.8-1V29c0-9-7-16-16-16z' fill='%2338bdf8'/%3E%3Ccircle cx='26' cy='29' r='2.6' fill='%23090b10'/%3E%3Ccircle cx='38' cy='29' r='2.6' fill='%23090b10'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div id="library-view" class="view">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">👻</span>
+        <div>
+          <h1>Fantasma</h1>
+          <p class="subtitle">Memória visual local · <span id="item-count">0</span> referências</p>
+        </div>
+      </div>
+      <button id="open-backup-btn" class="icon-btn" type="button" aria-label="Backup JSON" title="Exportar / Importar backup">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+          <polyline points="7 10 12 15 17 10"/>
+          <line x1="12" y1="15" x2="12" y2="3"/>
+        </svg>
+      </button>
+    </header>
+
+    <main class="content">
+      <section class="controls-bar" aria-label="Filtros">
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"/>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>
+          <input id="search-input" type="search" placeholder="Buscar mochila, gaveta, cabos..." autocomplete="off">
+        </div>
+
+        <div id="category-chips" class="chips" role="tablist" aria-label="Categorias">
+          <button class="chip active" type="button" data-category="Todas" role="tab" aria-selected="true">Todas</button>
+          <button class="chip" type="button" data-category="Mochila" role="tab" aria-selected="false">Mochila</button>
+          <button class="chip" type="button" data-category="Gaveta" role="tab" aria-selected="false">Gaveta</button>
+          <button class="chip" type="button" data-category="Cabos/TV" role="tab" aria-selected="false">Cabos/TV</button>
+          <button class="chip" type="button" data-category="Viagem" role="tab" aria-selected="false">Viagem</button>
+          <button class="chip" type="button" data-category="Outro" role="tab" aria-selected="false">Outro</button>
+        </div>
+      </section>
+
+      <div id="storage-warning" class="banner warning hidden" role="status"></div>
+
+      <section id="template-grid" class="grid" aria-live="polite"></section>
+
+      <section id="empty-state" class="empty-state hidden">
+        <div class="empty-emoji" aria-hidden="true">👻</div>
+        <h2 id="empty-title">Nenhuma referência salva</h2>
+        <p id="empty-text">Fotografe sua mochila, gaveta ou cabeamento da TV. Tudo fica salvo localmente no IndexedDB do seu dispositivo.</p>
+        <button id="empty-add-btn" class="btn primary" type="button">Capturar primeira foto</button>
+      </section>
+    </main>
+
+    <button id="fab-add-btn" class="fab" type="button" aria-label="Nova referência">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <line x1="12" y1="5" x2="12" y2="19"/>
+        <line x1="5" y1="12" x2="19" y2="12"/>
+      </svg>
+      <span>Nova</span>
+    </button>
+  </div>
+
+  <!-- Ghost Overlay Mode (Fullscreen Live Rear Camera) -->
+  <div id="overlay-view" class="overlay-view hidden" aria-hidden="true">
+    <video id="camera-video" class="camera-video" autoplay playsinline muted></video>
+    <img id="ghost-image" class="ghost-image fit-cover tint-normal" alt="">
+
+    <div id="camera-fallback" class="camera-fallback hidden" role="alert">
+      <div class="fallback-card">
+        <div class="fallback-icon" aria-hidden="true">📷</div>
+        <h2 id="fallback-title">Câmera indisponível</h2>
+        <p id="fallback-message">Permita o acesso à câmera ou abra este site via HTTPS para ativar a sobreposição ao vivo.</p>
+        <div class="fallback-actions">
+          <button id="retry-camera-btn" class="btn primary" type="button">Tentar novamente</button>
+          <button id="fallback-back-btn" class="btn secondary" type="button">Voltar</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="overlay-hud-top" class="overlay-hud-top">
+      <button id="overlay-back-btn" class="hud-icon-btn" type="button" aria-label="Voltar para biblioteca">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="15 18 9 12 15 6"/>
+        </svg>
+      </button>
+      <div class="overlay-meta">
+        <div id="overlay-title" class="overlay-title"></div>
+        <div id="overlay-category" class="overlay-category"></div>
+      </div>
+      <a id="overlay-homebox-link" class="hud-icon-btn hidden" target="_blank" rel="noopener noreferrer" aria-label="Abrir item no Homebox" title="Abrir no Homebox">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+          <polyline points="15 3 21 3 21 9"/>
+          <line x1="10" y1="14" x2="21" y2="3"/>
+        </svg>
+      </a>
+      <button id="overlay-hide-hud-btn" class="hud-icon-btn" type="button" aria-label="Alternar controles" title="Mostrar/ocultar controles">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+          <circle cx="12" cy="12" r="3"/>
+        </svg>
+      </button>
+    </div>
+
+    <div id="overlay-hud-bottom" class="overlay-hud-bottom">
+      <div class="slider-row">
+        <label for="opacity-slider">Opacidade</label>
+        <input id="opacity-slider" type="range" min="0" max="100" value="45" step="1">
+        <span id="opacity-value" class="opacity-value">45%</span>
+      </div>
+
+      <div class="compare-row">
+        <button id="blink-btn" class="hud-btn primary-soft" type="button" aria-pressed="false">
+          <span>Piscar</span>
+          <small>0% ↔ 65%</small>
+        </button>
+        <button id="hold-compare-btn" class="hud-btn" type="button">
+          <span>Comparar</span>
+          <small>Segure</small>
+        </button>
+      </div>
+
+      <div class="toggles-row">
+        <button id="tint-btn" class="hud-pill" type="button">Filtro: Normal</button>
+        <button id="fit-btn" class="hud-pill" type="button">Ajuste: Cover</button>
+        <button id="rotate-btn" class="hud-pill" type="button">Girar 0°</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add / Edit Template Modal -->
+  <div id="editor-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="editor-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="editor-title">Nova referência</h2>
+        <button id="close-editor-btn" class="icon-btn" type="button" aria-label="Fechar">✕</button>
+      </div>
+
+      <form id="editor-form" class="modal-body">
+        <div class="photo-picker">
+          <div id="photo-preview-wrap" class="photo-preview empty">
+            <img id="photo-preview-img" alt="Prévia da foto de referência">
+            <span id="photo-preview-placeholder">Tire ou importe uma foto</span>
+          </div>
+          <div class="photo-actions">
+            <label class="btn secondary file-btn">
+              <span>📷 Tirar foto</span>
+              <input id="input-camera" type="file" accept="image/*" capture="environment" hidden>
+            </label>
+            <label class="btn secondary file-btn">
+              <span>🖼️ Galeria</span>
+              <input id="input-gallery" type="file" accept="image/*" hidden>
+            </label>
+          </div>
+        </div>
+
+        <label class="field">
+          <span>Nome *</span>
+          <input id="field-name" type="text" maxlength="80" placeholder="Ex.: Mochila do trabalho" required>
+        </label>
+
+        <label class="field">
+          <span>Categoria</span>
+          <select id="field-category">
+            <option value="Mochila">Mochila</option>
+            <option value="Gaveta">Gaveta</option>
+            <option value="Cabos/TV">Cabos/TV</option>
+            <option value="Viagem">Viagem</option>
+            <option value="Outro">Outro</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>URL no Homebox <small>(opcional)</small></span>
+          <input id="field-homebox" type="url" inputmode="url" placeholder="https://box.home.gabrielbrina.com.br/item/...">
+        </label>
+
+        <label class="field">
+          <span>Notas <small>(opcional)</small></span>
+          <textarea id="field-notes" rows="2" maxlength="280" placeholder="Ex.: Adaptador HDMI no bolso lateral"></textarea>
+        </label>
+
+        <div id="editor-error" class="form-error hidden" role="alert"></div>
+
+        <div class="modal-footer">
+          <button id="delete-item-btn" class="btn danger hidden" type="button">Excluir</button>
+          <div class="spacer"></div>
+          <button id="cancel-editor-btn" class="btn secondary" type="button">Cancelar</button>
+          <button id="save-item-btn" class="btn primary" type="submit">Salvar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Backup Export / Import Modal -->
+  <div id="backup-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="backup-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="backup-title">Backup local (JSON)</h2>
+        <button id="close-backup-btn" class="icon-btn" type="button" aria-label="Fechar">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <p class="backup-summary">
+          Suas fotos ficam salvas apenas no navegador deste aparelho (IndexedDB). Use o backup JSON para levar suas referências entre o S26 Ultra e o tablet Android.
+        </p>
+
+        <div class="backup-stats">
+          <div>
+            <strong id="backup-count">0</strong>
+            <span>referências</span>
+          </div>
+          <div>
+            <strong id="backup-size">0 KB</strong>
+            <span>tamanho estimado</span>
+          </div>
+        </div>
+
+        <button id="export-json-btn" class="btn primary full" type="button">Exportar backup JSON</button>
+
+        <div class="divider"></div>
+
+        <label class="field">
+          <span>Modo de importação</span>
+          <select id="import-mode">
+            <option value="merge">Mesclar com existentes (manter tudo)</option>
+            <option value="replace">Substituir biblioteca atual</option>
+          </select>
+        </label>
+
+        <label class="btn secondary full file-btn">
+          <span>Importar backup JSON</span>
+          <input id="import-json-input" type="file" accept="application/json,.json" hidden>
+        </label>
+
+        <div id="backup-status" class="backup-status hidden" role="status"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+</body>
+</html>

@@ -1,0 +1,11 @@
+[Unit]
+Description=Agenda diaria do backup do Audiobookshelf (04:45, entre BrinaBooks 04:35 e pCloud 05:00)
+
+[Timer]
+OnCalendar=*-*-* 04:45:00
+Persistent=true
+RandomizedDelaySec=60
+Unit=audiobookshelf-backup.service
+
+[Install]
+WantedBy=timers.target

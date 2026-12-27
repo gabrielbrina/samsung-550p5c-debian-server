@@ -37,8 +37,20 @@ import tempfile
 SUNDAY_EDITION_DIR = Path("/srv/dados/compartilhado/kindle/sunday-edition")
 SUNDAY_STEM_RE = re.compile(r"^BRINA-Sunday-\d{4}-\d{2}-\d{2}$")
 MOVIES_DIR = Path("/srv/dados/midia/filmes")
+MEDIA_ROOT = Path("/srv/dados/midia")
 MOVIE_EXTENSIONS = frozenset({".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv", ".webm"})
 BRINAFLIX_URL = "https://flix.home.gabrielbrina.com.br"
+JELLYFIN_SETUP_HINT = (
+    "Configure JELLYFIN_API_KEY em /etc/default/brina-telegram-bot "
+    "(crie a chave em https://flix.home.gabrielbrina.com.br/ → Painel → Chaves de API)."
+)
+SUBTITLE_SUFFIXES: tuple[str, ...] = (".pt-BR.srt", ".pt-PT.srt", ".pt.srt", ".en.srt", ".srt")
+MAX_SRT_BYTES = 5 * 1024 * 1024
+_SRT_TIMING_RE = re.compile(
+    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
+)
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
+_ASS_TAG_RE = re.compile(r"\{\\[^}]*\}")
 HOMEBOX_DB_PATH = Path("/srv/local/homebox/data/homebox.db")
 HOMEBOX_URL = "https://box.home.gabrielbrina.com.br"
 JELLYFIN_HOST = "127.0.0.1"
@@ -93,6 +105,7 @@ HELP_TEXT = (
     "/hoje — resumo diário, garantias Homebox e Sunday Edition (.done)\n"
     "/fila — downloads ativos e recentes\n"
     "/cinema [max_min] — roleta BRINAFLIX (3 filmes, ex: /cinema 95)\n"
+    "/sussurro — últimas 4 falas do filme/série em reprodução no Jellyfin\n"
     "/rota — diagnóstico Tailscale (Direct vs DERP relay)\n"
     "/status — serviços essenciais e endpoints locais\n"
     "/disco — SSD, HDD (/srv/dados) e espaço livre\n"
@@ -134,6 +147,7 @@ BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "continuar", "description": "Continuar curso pelo checklist SilverBullet"},
     {"command": "enviar", "description": "Enviar arquivo local (≤2 GiB) p/ Salvas"},
     {"command": "cinema", "description": "Roleta BRINAFLIX (3 filmes)"},
+    {"command": "sussurro", "description": "Últimas 4 falas da legenda no Jellyfin"},
     {"command": "rota", "description": "Diagnóstico Tailscale (Direct vs DERP)"},
     {"command": "livros", "description": "BrinaBooks, BookOrbit e snapshot diário"},
     {"command": "nota", "description": "Nota rápida no SilverBullet"},
@@ -159,6 +173,9 @@ PANEL_MARKUP: dict[str, Any] = {
         [
             {"text": "☀️ Hoje", "callback_data": "panel:hoje"},
             {"text": "🗺️ Rota", "callback_data": "panel:rota"},
+            {"text": "👂 Sussurro", "callback_data": "panel:sussurro"},
+        ],
+        [
             {"text": "🔄 Atualizar", "callback_data": "panel:home"},
         ],
         [
@@ -471,6 +488,222 @@ def sample_local_movies(
         }
         for p in picked
     ]
+
+
+def default_jellyfin_sessions(
+    api_key: str,
+    timeout: int = 3,
+) -> list[dict[str, Any]] | None:
+    """Query local Jellyfin API (/Sessions) for active playback sessions."""
+    if not api_key:
+        return None
+    conn = http.client.HTTPConnection(JELLYFIN_HOST, JELLYFIN_PORT, timeout=timeout)
+    try:
+        conn.request("GET", "/Sessions", headers={"X-Emby-Token": api_key, "Accept": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read(2 * 1024 * 1024)
+        if resp.status != 200:
+            return None
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    finally:
+        conn.close()
+    if not isinstance(payload, list):
+        return None
+    return [item for item in payload if isinstance(item, dict)]
+
+
+def _extract_position_ticks(session: dict[str, Any]) -> float | None:
+    play_state = session.get("PlayState")
+    if not isinstance(play_state, dict):
+        return None
+    ticks = play_state.get("PositionTicks")
+    if type(ticks) in (int, float) and ticks >= 0:
+        return float(ticks)
+    return None
+
+
+def pick_active_jellyfin_session(sessions: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Pick the best active playing/paused Jellyfin session with NowPlayingItem and PositionTicks."""
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    for session in sessions:
+        item = session.get("NowPlayingItem")
+        if not isinstance(item, dict):
+            continue
+        ticks = _extract_position_ticks(session)
+        if ticks is None:
+            continue
+        play_state = session.get("PlayState")
+        is_paused = bool(play_state.get("IsPaused", False)) if isinstance(play_state, dict) else False
+        has_path = bool(str(item.get("Path") or "").strip())
+        # Lower rank = higher priority: playing+path > paused+path > playing > paused
+        rank = (0 if has_path else 2) + (1 if is_paused else 0)
+        candidates.append((rank, session))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0])
+    return candidates[0][1]
+
+
+def format_media_title(item: dict[str, Any]) -> str:
+    """Format a movie or episode title cleanly for Telegram display."""
+    name = str(item.get("Name") or "").strip()
+    series_name = str(item.get("SeriesName") or "").strip()
+    if series_name:
+        season = item.get("ParentIndexNumber")
+        episode = item.get("IndexNumber")
+        ep_code = ""
+        if type(season) is int and type(episode) is int:
+            ep_code = f"S{season:02d}E{episode:02d}"
+        elif type(episode) is int:
+            ep_code = f"E{episode:02d}"
+        parts = [p for p in (ep_code, name) if p]
+        return f"{series_name} — {' '.join(parts)}" if parts else series_name
+    return name or "Mídia em reprodução"
+
+
+def format_timestamp_mmss(seconds: float) -> str:
+    """Format non-negative seconds as MM:SS (or HH:MM:SS when >= 1 hour)."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def find_matching_srt(
+    media_path_raw: str,
+    *,
+    media_root: Path = MEDIA_ROOT,
+) -> Path | None:
+    """Find the best external .srt next to a media file, strictly inside media_root."""
+    raw = media_path_raw.strip()
+    if not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    candidate = Path(raw)
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    try:
+        root_resolved = media_root.resolve()
+        media_resolved = candidate.resolve()
+    except OSError:
+        return None
+    if not media_resolved.is_relative_to(root_resolved):
+        return None
+
+    parent = media_resolved.parent
+    stem = media_resolved.stem
+    if not stem:
+        return None
+    try:
+        if not parent.is_dir():
+            return None
+    except OSError:
+        return None
+
+    def _validate_srt(path: Path) -> Path | None:
+        try:
+            if not path.is_file():
+                return None
+            resolved = path.resolve()
+            if not resolved.is_relative_to(root_resolved):
+                return None
+            if resolved.suffix.lower() != ".srt":
+                return None
+            return resolved
+        except OSError:
+            return None
+
+    # Exact priority match first (.pt-BR.srt, .pt-PT.srt, .pt.srt, .en.srt, .srt)
+    for suffix in SUBTITLE_SUFFIXES:
+        found = _validate_srt(parent / f"{stem}{suffix}")
+        if found is not None:
+            return found
+
+    # Case-insensitive fallback in the same directory
+    try:
+        siblings = [p for p in parent.iterdir() if p.name.startswith(f"{stem}.")]
+    except OSError:
+        return None
+    lower_map = {p.name[len(stem):].lower(): p for p in siblings}
+    for suffix in SUBTITLE_SUFFIXES:
+        hit = lower_map.get(suffix.lower())
+        if hit is not None:
+            found = _validate_srt(hit)
+            if found is not None:
+                return found
+    return None
+
+
+def _timing_to_seconds(h: str, m: str, s: str, ms: str) -> float:
+    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+
+
+def parse_srt_text(text: str) -> list[tuple[float, float, str]]:
+    """Parse SRT subtitle text into sorted (start_sec, end_sec, clean_text) cues."""
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    cues: list[tuple[float, float, str]] = []
+    for block in re.split(r"\n{2,}", normalized.strip()):
+        lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        timing_idx = -1
+        match: re.Match[str] | None = None
+        for idx, line in enumerate(lines):
+            m = _SRT_TIMING_RE.search(line)
+            if m is not None:
+                timing_idx = idx
+                match = m
+                break
+        if match is None:
+            continue
+        start_sec = _timing_to_seconds(match.group(1), match.group(2), match.group(3), match.group(4))
+        end_sec = _timing_to_seconds(match.group(5), match.group(6), match.group(7), match.group(8))
+        raw_dialogue = lines[timing_idx + 1:]
+        cleaned_lines: list[str] = []
+        for ln in raw_dialogue:
+            ln = _HTML_TAG_RE.sub("", ln)
+            ln = _ASS_TAG_RE.sub("", ln)
+            ln = re.sub(r"\s+", " ", ln).strip()
+            if ln:
+                cleaned_lines.append(ln)
+        if not cleaned_lines:
+            continue
+        cues.append((start_sec, end_sec, " ".join(cleaned_lines)))
+    cues.sort(key=lambda c: c[0])
+    return cues
+
+
+def parse_srt_cues(srt_path: Path, *, max_bytes: int = MAX_SRT_BYTES) -> list[tuple[float, float, str]]:
+    """Read an .srt file (UTF-8 with latin-1 fallback) and parse dialogue cues."""
+    try:
+        with srt_path.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError:
+        return []
+    if len(raw) > max_bytes:
+        raw = raw[:max_bytes]
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1", errors="replace")
+    return parse_srt_text(text)
+
+
+def extract_recent_cues(
+    cues: list[tuple[float, float, str]],
+    pos_sec: float,
+    *,
+    limit: int = 4,
+) -> list[tuple[float, float, str]]:
+    """Return the last `limit` dialogue cues whose start time is <= pos_sec + 1.0."""
+    cutoff = pos_sec + 1.0
+    eligible = [cue for cue in cues if cue[0] <= cutoff]
+    if limit <= 0:
+        return []
+    return eligible[-limit:]
 
 
 def default_tailscale_status(timeout: int = TAILSCALE_TIMEOUT_SECONDS) -> dict[str, Any] | None:
@@ -1031,11 +1264,13 @@ class CommandHandler:
         state: Any | None = None,
         sunday_dir: Path = SUNDAY_EDITION_DIR,
         movies_dir: Path = MOVIES_DIR,
+        media_root: Path = MEDIA_ROOT,
         homebox_db_path: Path = HOMEBOX_DB_PATH,
         data_mount: Path = DATA_MOUNT,
         tdl_bin: Path = DEFAULT_TDL_BIN,
         tdl_storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
         jellyfin_movies: Callable[[str, int | None, int], list[dict[str, Any]] | None] = default_jellyfin_movies,
+        jellyfin_sessions: Callable[[str, int], list[dict[str, Any]] | None] = default_jellyfin_sessions,
         tailscale_status: Callable[[int], dict[str, Any] | None] = default_tailscale_status,
         readeck_save: Callable[[str, list[str], str, int], tuple[bool, str]] = default_readeck_save,
         ezbookkeeping_add: Callable[[int, str, str, int], tuple[bool, str]] = default_ezbookkeeping_add,
@@ -1049,11 +1284,13 @@ class CommandHandler:
         self._state = state
         self._sunday_dir = sunday_dir
         self._movies_dir = movies_dir
+        self._media_root = media_root
         self._homebox_db_path = homebox_db_path
         self._data_mount = data_mount
         self._tdl_bin = tdl_bin
         self._tdl_storage_path = tdl_storage_path
         self._jellyfin_movies = jellyfin_movies
+        self._jellyfin_sessions = jellyfin_sessions
         self._tailscale_status = tailscale_status
         self._readeck_save = readeck_save
         self._ezbookkeeping_add = ezbookkeeping_add
@@ -1112,6 +1349,8 @@ class CommandHandler:
             return self.cmd_fila()
         if raw_cmd == "/cinema":
             return self.cmd_cinema(arg)
+        if raw_cmd == "/sussurro":
+            return self.cmd_sussurro()
         if raw_cmd == "/rota":
             return (self.cmd_rota(), None)
         if raw_cmd == "/status":
@@ -1150,6 +1389,11 @@ class CommandHandler:
         if view == "cinema":
             text, cinema_kb = self.cmd_cinema()
             rows = list(cinema_kb["inline_keyboard"]) if cinema_kb and "inline_keyboard" in cinema_kb else []
+            rows.extend(build_panel_keyboard()["inline_keyboard"])
+            return (text, {"inline_keyboard": rows})
+        if view == "sussurro":
+            text, sus_kb = self.cmd_sussurro()
+            rows = list(sus_kb["inline_keyboard"]) if sus_kb and "inline_keyboard" in sus_kb else []
             rows.extend(build_panel_keyboard()["inline_keyboard"])
             return (text, {"inline_keyboard": rows})
         if view == "rota":
@@ -1261,6 +1505,53 @@ class CommandHandler:
                     lines.append(f"{idx}. {item['name']}")
 
         lines.append(f"- Acesso: {BRINAFLIX_URL}")
+        return ("\n".join(lines), markup)
+
+    def cmd_sussurro(self) -> tuple[str, dict[str, Any] | None]:
+        """Return the last 4 subtitle cues from the active Jellyfin playback session."""
+        api_key = getattr(self._config, "jellyfin_api_key", "")
+        if not api_key:
+            return (JELLYFIN_SETUP_HINT, None)
+
+        markup: dict[str, Any] = {
+            "inline_keyboard": [
+                [{"text": "🔄 Atualizar falas", "callback_data": "sussurro:refresh"}],
+            ]
+        }
+        timeout = self._config.local_probe_timeout_seconds + 1
+        sessions = self._jellyfin_sessions(api_key, timeout)
+        if sessions is None:
+            return ("👂 Sussurro: não consegui consultar as sessões do Jellyfin agora.", markup)
+
+        session = pick_active_jellyfin_session(sessions)
+        if session is None:
+            return ("👂 Sussurro: nenhuma reprodução ativa no Jellyfin agora.", markup)
+
+        item = session["NowPlayingItem"]
+        play_state = session["PlayState"]
+        pos_ticks = _extract_position_ticks(session) or 0.0
+        pos_sec = pos_ticks / 10_000_000.0
+        paused = bool(play_state.get("IsPaused", False))
+        icon = "⏸" if paused else "▶️"
+        title = format_media_title(item)
+        header = f"👂 Sussurro — {title}\n{icon} {format_timestamp_mmss(pos_sec)}"
+
+        raw_path = str(item.get("Path") or "").strip()
+        if not raw_path:
+            return (f"{header}\nSem caminho de mídia reportado pelo Jellyfin.", markup)
+
+        srt_path = find_matching_srt(raw_path, media_root=self._media_root)
+        if srt_path is None:
+            return (f"{header}\nNenhuma legenda externa (.srt) válida encontrada ao lado do arquivo.", markup)
+
+        cues = parse_srt_cues(srt_path)
+        recent = extract_recent_cues(cues, pos_sec, limit=4)
+        if not recent:
+            return (f"{header} · {srt_path.name}\nNenhuma fala encontrada até este ponto na legenda.", markup)
+
+        lines = [f"{header} · {srt_path.name}", ""]
+        for start_sec, _end_sec, text in recent:
+            lines.append(f"[{format_timestamp_mmss(start_sec)}] {text}")
         return ("\n".join(lines), markup)
 
     def cmd_rota(self) -> str:

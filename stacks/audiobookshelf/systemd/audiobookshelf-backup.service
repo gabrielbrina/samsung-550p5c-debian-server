@@ -1,0 +1,24 @@
+[Unit]
+Description=Audiobookshelf (BRINAAUDIO) - Backup SQLite online com allowlist positiva
+RequiresMountsFor=/srv/dados
+AssertPathIsMountPoint=/srv/dados
+BindsTo=srv-dados.mount
+After=local-fs.target srv-dados.mount
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/audiobookshelf
+ExecStart=/usr/local/sbin/audiobookshelf-backup.py backup
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadOnlyPaths=/srv/local/audiobookshelf/config
+ReadWritePaths=/srv/dados/backups/audiobookshelf /run/lock
+UMask=0077
+TimeoutStartSec=180
