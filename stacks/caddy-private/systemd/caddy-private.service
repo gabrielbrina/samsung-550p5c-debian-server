@@ -1,0 +1,26 @@
+[Unit]
+Description=Caddy Private Wildcard HTTPS Reverse Proxy (Tailscale-only)
+After=docker.service tailscaled.service network-online.target
+Wants=network-online.target
+Requires=docker.service tailscaled.service
+ConditionPathExists=/opt/caddy-private/docker-compose.yml
+ConditionPathExists=/opt/caddy-private/Caddyfile
+ConditionPathExists=/etc/default/caddy-private
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/caddy-private
+EnvironmentFile=/etc/default/caddy-private
+# Foreground mode so systemd tracks lifecycle cleanly; restart: "no" in compose.
+ExecStartPre=/usr/bin/docker compose --env-file /etc/default/caddy-private -f /opt/caddy-private/docker-compose.yml config --quiet
+ExecStart=/usr/bin/docker compose --env-file /etc/default/caddy-private -f /opt/caddy-private/docker-compose.yml up --no-deps --force-recreate caddy-private
+ExecStop=/usr/bin/docker compose --env-file /etc/default/caddy-private -f /opt/caddy-private/docker-compose.yml stop -t 20 caddy-private
+Restart=on-failure
+RestartSec=15s
+TimeoutStartSec=120s
+TimeoutStopSec=45s
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
