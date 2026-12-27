@@ -56,6 +56,31 @@ home.gabrielbrina.com.br, *.home.gabrielbrina.com.br {
 		reverse_proxy 127.0.0.1:8080
 	}
 
+	@save host save.home.gabrielbrina.com.br
+	handle @save {
+		reverse_proxy 127.0.0.1:8182
+	}
+
+	@files host files.home.gabrielbrina.com.br
+	handle @files {
+		reverse_proxy 127.0.0.1:3923
+	}
+
+	@notes host notes.home.gabrielbrina.com.br
+	handle @notes {
+		reverse_proxy 127.0.0.1:3000
+	}
+
+	@pdf host pdf.home.gabrielbrina.com.br
+	handle @pdf {
+		reverse_proxy 127.0.0.1:8183
+	}
+
+	@money host money.home.gabrielbrina.com.br
+	handle @money {
+		reverse_proxy 127.0.0.1:8184
+	}
+
 	handle {
 		respond 404
 	}

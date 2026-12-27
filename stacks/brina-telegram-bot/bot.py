@@ -60,6 +60,13 @@ def _handle_callback(
         telegram.edit_message_text(chat_id, message_id, text, reply_markup=markup)
         return
 
+    if cb_data.startswith("cinema:roll:"):
+        raw_max = cb_data.split(":", 2)[2].strip()
+        text, markup = handler.cmd_cinema(raw_max)
+        telegram.answer_callback_query(callback_query_id, "Sorteando outros 3 filmes...")
+        telegram.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+        return
+
     if cb_data.startswith("sunday:"):
         parts = cb_data.split(":", 2)
         if len(parts) == 3:

@@ -130,6 +130,7 @@ class Config:
     http_timeout_seconds: int
     local_probe_timeout_seconds: int
     state_retention_days: int
+    jellyfin_api_key: str = ""
 
     @classmethod
     def from_env(
@@ -171,6 +172,16 @@ class Config:
                 "opencode.key",
                 required=require_opencode_key_when_enabled,
             )
+
+        jellyfin_key_path = resolve_credential_path(
+            source,
+            "JELLYFIN_API_KEY_FILE",
+            "jellyfin.key",
+            "/etc/brina-telegram-bot/jellyfin.key",
+        )
+        jellyfin_api_key = source.get("JELLYFIN_API_KEY", "").strip()
+        if not jellyfin_api_key:
+            jellyfin_api_key = read_secret_file(jellyfin_key_path, "jellyfin.key", required=False)
 
         return cls(
             allowed_chat_id=allowed_chat_id,
@@ -224,4 +235,5 @@ class Config:
             state_retention_days=_parse_pos_int(
                 source.get("STATE_RETENTION_DAYS"), 14, "STATE_RETENTION_DAYS", 1, 365
             ),
+            jellyfin_api_key=jellyfin_api_key,
         )

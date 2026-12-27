@@ -79,6 +79,12 @@ Serviços leves que resolvem problemas concretos do dia a dia.
   - Monitoramento de **preços** selecionados.
 - **Homebox:** inventário patrimonial das **duas cidades**, com registro de itens, números de série, **NF-e** e **garantias**.
 - **BRINA Sunday Edition:** geração semanal automática de um **EPUB/PDF** para o **Kindle** consolidando destaques do **Readwise** + **BrinaBooks**.
+- **BRINA Extras (`stacks/brina-extras/`):** 5 utilitários ultra-leves (teto total `800 MiB`), loopback-only via Caddy wildcard HTTPS na tailnet — detalhes em [`14-brina-extras.md`](14-brina-extras.md):
+  - **Readeck** (`save.home.gabrielbrina.com.br`) — read-it-later leve.
+  - **Copyparty (`min`)** (`files.home.gabrielbrina.com.br`) — navegador somente leitura de `/srv/dados` sem thumbnails nem indexação pesada.
+  - **SilverBullet (`latest-slim`)** (`notes.home.gabrielbrina.com.br`) — base de notas Markdown sem Chromium.
+  - **BentoPDF (`bentopdf-simple`)** (`pdf.home.gabrielbrina.com.br`) — utilitários de PDF client-side (`read_only: true`).
+  - **ezBookkeeping** (`money.home.gabrielbrina.com.br`) — finanças pessoais em SQLite.
 
 **Critério de pronto:** cada utilidade rodando de forma leve e independente, com links adicionados ao `BRINA Home`.
 

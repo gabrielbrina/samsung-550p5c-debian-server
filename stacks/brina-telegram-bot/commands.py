@@ -3,21 +3,34 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import http.client
 import json
 from pathlib import Path
+import random
 import re
 import shutil
+import sqlite3
 import subprocess
 import time
 from typing import Any, Callable
+from urllib.parse import quote, urlencode
 
 from config import Config
 from opencode_go import OpenCodeGoClient
 
 SUNDAY_EDITION_DIR = Path("/srv/dados/compartilhado/kindle/sunday-edition")
 SUNDAY_STEM_RE = re.compile(r"^BRINA-Sunday-\d{4}-\d{2}-\d{2}$")
+MOVIES_DIR = Path("/srv/dados/midia/filmes")
+MOVIE_EXTENSIONS = frozenset({".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv", ".webm"})
+BRINAFLIX_URL = "https://flix.home.gabrielbrina.com.br"
+HOMEBOX_DB_PATH = Path("/srv/local/homebox/data/homebox.db")
+HOMEBOX_URL = "https://box.home.gabrielbrina.com.br"
+JELLYFIN_HOST = "127.0.0.1"
+JELLYFIN_PORT = 8096
+TAILSCALE_TIMEOUT_SECONDS = 4
+WARRANTY_DAYS_AHEAD = 30
+DIRECT_PLAY_CODECS = frozenset({"h264", "hevc", "h265"})
 
 ALLOWED_UNITS: tuple[str, ...] = (
     "ssh.service",
@@ -39,9 +52,10 @@ LOCAL_PROBES: dict[str, tuple[str, int, str]] = {
 HELP_TEXT = (
     "Comandos disponíveis:\n"
     "/painel — painel interativo com botões\n"
-    "/hoje — resumo diário + Sunday Edition (.done)\n"
+    "/hoje — resumo diário, garantias Homebox e Sunday Edition (.done)\n"
     "/fila — downloads ativos e recentes\n"
-    "/cinema — status do Jellyfin e últimos downloads\n"
+    "/cinema [max_min] — roleta BRINAFLIX (3 filmes, ex: /cinema 95)\n"
+    "/rota — diagnóstico Tailscale (Direct vs DERP relay)\n"
     "/status — serviços essenciais e endpoints locais\n"
     "/disco — SSD, HDD (/srv/dados) e espaço livre\n"
     "/backup — último backup pCloud, .verified e cryptcheck\n"
@@ -69,6 +83,9 @@ def build_panel_keyboard() -> dict[str, Any]:
             ],
             [
                 {"text": "☀️ Hoje", "callback_data": "panel:hoje"},
+                {"text": "🗺️ Rota", "callback_data": "panel:rota"},
+            ],
+            [
                 {"text": "🔄 Atualizar", "callback_data": "panel:main"},
             ],
         ]
@@ -251,6 +268,291 @@ def _root_disk_fallback() -> str:
         return "n/d"
 
 
+def parse_cinema_max_minutes(arg: str) -> int | None:
+    """Parse optional max runtime in minutes for /cinema (1..600)."""
+    text = arg.strip()
+    if not text or text in ("0", "all", "todos"):
+        return None
+    if not text.isascii() or not text.isdigit():
+        return None
+    val = int(text)
+    if val <= 0 or val > 600:
+        return None
+    return val
+
+
+def default_jellyfin_movies(
+    api_key: str,
+    max_minutes: int | None = None,
+    timeout: int = 3,
+) -> list[dict[str, Any]] | None:
+    """Query local Jellyfin API for unplayed movies with Direct Play codec info."""
+    if not api_key:
+        return None
+    query = urlencode(
+        {
+            "Recursive": "true",
+            "IncludeItemTypes": "Movie",
+            "IsPlayed": "false",
+            "Fields": "MediaStreams,RunTimeTicks",
+            "Limit": "150",
+        }
+    )
+    conn = http.client.HTTPConnection(JELLYFIN_HOST, JELLYFIN_PORT, timeout=timeout)
+    try:
+        conn.request("GET", f"/Items?{query}", headers={"X-Emby-Token": api_key, "Accept": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read(2 * 1024 * 1024)
+        if resp.status != 200:
+            return None
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    finally:
+        conn.close()
+
+    items = payload.get("Items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return None
+
+    movies: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("Name") or "").strip()
+        if not name:
+            continue
+        year = item.get("ProductionYear")
+        ticks = item.get("RunTimeTicks")
+        minutes: int | None = None
+        if type(ticks) in (int, float) and ticks > 0:
+            minutes = int(round(float(ticks) / 600_000_000.0))
+        if max_minutes is not None and minutes is not None and minutes > max_minutes:
+            continue
+        if max_minutes is not None and minutes is None:
+            continue
+        codec = ""
+        streams = item.get("MediaStreams")
+        if isinstance(streams, list):
+            for st in streams:
+                if isinstance(st, dict) and st.get("Type") == "Video":
+                    codec = str(st.get("Codec") or "").strip().lower()
+                    break
+        direct_play = codec in DIRECT_PLAY_CODECS if codec else False
+        movies.append(
+            {
+                "name": name,
+                "year": year if type(year) is int else None,
+                "minutes": minutes,
+                "codec": codec.upper() if codec else "",
+                "direct_play": direct_play,
+            }
+        )
+    return movies
+
+
+def sample_local_movies(
+    movies_dir: Path = MOVIES_DIR,
+    limit: int = 3,
+    rng: random.Random | None = None,
+) -> list[dict[str, Any]] | None:
+    """Fail-safe read-only sampler of movie files under /srv/dados/midia/filmes."""
+    try:
+        if not movies_dir.is_dir():
+            return None
+        candidates: list[Path] = []
+        for entry in movies_dir.iterdir():
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_file() and entry.suffix.lower() in MOVIE_EXTENSIONS:
+                    candidates.append(entry)
+                elif entry.is_dir():
+                    for sub in entry.iterdir():
+                        if not sub.name.startswith(".") and sub.is_file() and sub.suffix.lower() in MOVIE_EXTENSIONS:
+                            candidates.append(sub)
+            except OSError:
+                continue
+    except OSError:
+        return None
+
+    if not candidates:
+        return []
+    chooser = rng if rng is not None else random.Random()
+    picked = chooser.sample(candidates, k=min(limit, len(candidates)))
+    return [
+        {
+            "name": p.stem,
+            "year": None,
+            "minutes": None,
+            "codec": "",
+            "direct_play": False,
+        }
+        for p in picked
+    ]
+
+
+def default_tailscale_status(timeout: int = TAILSCALE_TIMEOUT_SECONDS) -> dict[str, Any] | None:
+    """Run `tailscale status --json` with shell=False and short timeout."""
+    ts_bin = shutil.which("tailscale") or "/usr/bin/tailscale"
+    try:
+        proc = subprocess.run(
+            [ts_bin, "status", "--json"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _short_ts_name(node: dict[str, Any]) -> str:
+    host = str(node.get("HostName") or "").strip()
+    if host:
+        return host
+    dns = str(node.get("DNSName") or "").strip().rstrip(".")
+    return dns.split(".", 1)[0] if dns else "desconhecido"
+
+
+def format_tailscale_route_report(data: dict[str, Any]) -> str:
+    """Format sanitized Tailscale node/peer route & DERP relay status (no keys/IPs)."""
+    lines = ["🗺️ Tailscale (/rota):"]
+    self_node = data.get("Self")
+    if isinstance(self_node, dict):
+        s_name = _short_ts_name(self_node)
+        s_online = "online" if self_node.get("Online") is not False else "offline"
+        s_relay = str(self_node.get("Relay") or "").strip()
+        s_route = f"DERP ({s_relay})" if s_relay else "local"
+        lines.append(f"- {s_name} (este servidor): {s_online} | {s_route}")
+
+    peers_raw = data.get("Peer")
+    peers: list[dict[str, Any]] = []
+    if isinstance(peers_raw, dict):
+        peers = [p for p in peers_raw.values() if isinstance(p, dict)]
+    peers.sort(key=lambda p: (not bool(p.get("Online")), _short_ts_name(p).lower()))
+
+    if not peers:
+        lines.append("- Peers: nenhum peer retornado")
+        return "\n".join(lines)
+
+    for peer in peers:
+        name = _short_ts_name(peer)
+        online = bool(peer.get("Online"))
+        cur_addr = str(peer.get("CurAddr") or "").strip()
+        relay = str(peer.get("Relay") or "").strip()
+        if not online:
+            state = "offline"
+            route = f"último relay {relay}" if relay else "sem rota ativa"
+        elif cur_addr:
+            state = "online"
+            route = "Direct"
+        elif relay:
+            state = "online"
+            route = f"DERP ({relay})"
+        else:
+            state = "online"
+            route = "relay/aguardando"
+        icon = "🟢" if online else "⚪"
+        lines.append(f"{icon} {name}: {state} | {route}")
+    return "\n".join(lines)
+
+
+def _parse_iso_date(value: Any) -> date | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or text.startswith("0001-01-01"):
+        return None
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})", text)
+    if not match:
+        return None
+    try:
+        return date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+
+
+def query_homebox_warranties(
+    db_path: Path = HOMEBOX_DB_PATH,
+    *,
+    days_ahead: int = WARRANTY_DAYS_AHEAD,
+    today: date | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only SQLite query for Homebox items with warranty expiring within `days_ahead` days."""
+    try:
+        if not db_path.is_file() or db_path.stat().st_size == 0:
+            return []
+    except OSError:
+        return []
+
+    ref_day = today if today is not None else datetime.now(timezone.utc).date()
+    uri = f"file:{quote(str(db_path))}?mode=ro"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.execute("PRAGMA query_only=ON")
+        cols_info = conn.execute("PRAGMA table_info(items)").fetchall()
+        cols = {str(row[1]).lower(): str(row[1]) for row in cols_info if len(row) >= 2}
+        if "name" not in cols:
+            return []
+        warranty_col = None
+        for candidate in (
+            "warranty_expires",
+            "warranty_expires_at",
+            "warranty_expiration",
+            "warranty_expiration_date",
+        ):
+            if candidate in cols:
+                warranty_col = cols[candidate]
+                break
+        if warranty_col is None:
+            return []
+
+        select_parts = [cols["name"], warranty_col]
+        where_parts = [f"{warranty_col} IS NOT NULL", f"TRIM({warranty_col}) != ''"]
+        if "archived" in cols:
+            where_parts.append(f"COALESCE({cols['archived']}, 0) = 0")
+        if "lifetime_warranty" in cols:
+            where_parts.append(f"COALESCE({cols['lifetime_warranty']}, 0) = 0")
+
+        sql = f"SELECT {', '.join(select_parts)} FROM items WHERE {' AND '.join(where_parts)}"
+        rows = conn.execute(sql).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    expiring: list[dict[str, Any]] = []
+    for name, raw_exp in rows:
+        exp_date = _parse_iso_date(raw_exp)
+        if exp_date is None:
+            continue
+        delta = (exp_date - ref_day).days
+        if 0 <= delta <= days_ahead:
+            expiring.append(
+                {
+                    "name": str(name).strip() or "item",
+                    "expires": exp_date.isoformat(),
+                    "days_left": delta,
+                }
+            )
+    expiring.sort(key=lambda item: (item["days_left"], item["name"].lower()))
+    return expiring
+
+
 class CommandHandler:
     """Dispatches allowlisted read-only commands plus /go to OpenCodeGoClient."""
 
@@ -261,17 +563,27 @@ class CommandHandler:
         *,
         state: Any | None = None,
         sunday_dir: Path = SUNDAY_EDITION_DIR,
+        movies_dir: Path = MOVIES_DIR,
+        homebox_db_path: Path = HOMEBOX_DB_PATH,
+        jellyfin_movies: Callable[[str, int | None, int], list[dict[str, Any]] | None] = default_jellyfin_movies,
+        tailscale_status: Callable[[int], dict[str, Any] | None] = default_tailscale_status,
         systemd_show: Callable[[str, int], str] = default_systemd_show,
         http_probe: Callable[[str, int], str] = default_http_probe,
         clock: Callable[[], float] = time.time,
+        rng: random.Random | None = None,
     ) -> None:
         self._config = config
         self._opencode = opencode
         self._state = state
         self._sunday_dir = sunday_dir
+        self._movies_dir = movies_dir
+        self._homebox_db_path = homebox_db_path
+        self._jellyfin_movies = jellyfin_movies
+        self._tailscale_status = tailscale_status
         self._systemd_show = systemd_show
         self._http_probe = http_probe
         self._clock = clock
+        self._rng = rng
 
     def _health(self) -> HealthSnapshot:
         return load_health_snapshot(
@@ -308,7 +620,9 @@ class CommandHandler:
         if raw_cmd == "/fila":
             return self.cmd_fila()
         if raw_cmd == "/cinema":
-            return self.cmd_cinema()
+            return self.cmd_cinema(arg)
+        if raw_cmd == "/rota":
+            return (self.cmd_rota(), None)
         if raw_cmd == "/status":
             return (self.cmd_status(), None)
         if raw_cmd == "/disco":
@@ -333,8 +647,12 @@ class CommandHandler:
         if view == "livros":
             return (self.cmd_livros(), build_panel_keyboard())
         if view == "cinema":
-            text, _ = self.cmd_cinema()
-            return (text, build_panel_keyboard())
+            text, cinema_kb = self.cmd_cinema()
+            rows = list(cinema_kb["inline_keyboard"]) if cinema_kb and "inline_keyboard" in cinema_kb else []
+            rows.extend(build_panel_keyboard()["inline_keyboard"])
+            return (text, {"inline_keyboard": rows})
+        if view == "rota":
+            return (self.cmd_rota(), build_panel_keyboard())
         if view == "fila":
             text, fila_kb = self.cmd_fila()
             rows = list(fila_kb["inline_keyboard"]) if fila_kb and "inline_keyboard" in fila_kb else []
@@ -391,25 +709,64 @@ class CommandHandler:
         markup = {"inline_keyboard": buttons} if buttons else None
         return ("\n".join(lines), markup)
 
-    def cmd_cinema(self) -> tuple[str, dict[str, Any] | None]:
-        timeout = self._config.local_probe_timeout_seconds
-        lines = [
-            "🎬 Cinema (BRINAFLIX):",
-            f"- jellyfin.service: {self._systemd_show('jellyfin.service', timeout)}",
-            f"- Jellyfin (:8096): {self._http_probe('jellyfin', timeout)}",
-            "- Acesso: https://flix.home.gabrielbrina.com.br",
-        ]
-        if self._state is not None:
-            recent = [
-                j
-                for j in self._state.list_download_jobs(limit=5)
-                if j.get("kind") in ("gofile", "gdrive") and j.get("status") == "done"
+    def cmd_cinema(self, arg: str = "") -> tuple[str, dict[str, Any]]:
+        max_min = parse_cinema_max_minutes(arg)
+        roll_arg = str(max_min) if max_min is not None else ""
+        markup: dict[str, Any] = {
+            "inline_keyboard": [
+                [{"text": "🎲 Sortear outros 3", "callback_data": f"cinema:roll:{roll_arg}"}],
+                [{"text": "🎬 Abrir BRINAFLIX", "url": BRINAFLIX_URL}],
             ]
-            if recent:
-                lines.append("Últimos downloads de mídia:")
-                for job in recent[:3]:
-                    lines.append(f"• #{job['id']} ({job['kind']}): {job.get('result') or 'concluído'}")
-        return ("\n".join(lines), None)
+        }
+
+        header = f"🎬 Roleta BRINAFLIX (≤{max_min} min):" if max_min is not None else "🎬 Roleta BRINAFLIX:"
+        lines = [header]
+
+        movies: list[dict[str, Any]] | None = None
+        source_label = ""
+        api_key = getattr(self._config, "jellyfin_api_key", "")
+        if api_key:
+            movies = self._jellyfin_movies(api_key, max_min, self._config.local_probe_timeout_seconds + 1)
+            if movies is not None:
+                source_label = "Jellyfin (não assistidos)"
+
+        if movies is not None:
+            chooser = self._rng if self._rng is not None else random.Random()
+            if movies:
+                picked = chooser.sample(movies, k=min(3, len(movies)))
+                lines.append(f"Fonte: {source_label}")
+                for idx, item in enumerate(picked, start=1):
+                    year_txt = f" ({item['year']})" if item.get("year") else ""
+                    min_txt = f" · {item['minutes']} min" if item.get("minutes") else ""
+                    codec = item.get("codec") or ""
+                    if codec:
+                        dp_txt = f" · Direct Play {codec}" if item.get("direct_play") else f" · {codec}"
+                    else:
+                        dp_txt = ""
+                    lines.append(f"{idx}. {item['name']}{year_txt}{min_txt}{dp_txt}")
+            else:
+                lines.append("Nenhum filme não assistido encontrado com esse filtro.")
+        else:
+            local_picked = sample_local_movies(self._movies_dir, limit=3, rng=self._rng)
+            if local_picked is None:
+                lines.append("- Acervo indisponível (/srv/dados/midia/filmes não montado ou inacessível).")
+            elif not local_picked:
+                lines.append("- Nenhum arquivo de filme encontrado em /srv/dados/midia/filmes.")
+            else:
+                lines.append("Fonte: /srv/dados/midia/filmes (modo offline/sem API key)")
+                if max_min is not None:
+                    lines.append("(filtro de duração indisponível sem JELLYFIN_API_KEY)")
+                for idx, item in enumerate(local_picked, start=1):
+                    lines.append(f"{idx}. {item['name']}")
+
+        lines.append(f"- Acesso: {BRINAFLIX_URL}")
+        return ("\n".join(lines), markup)
+
+    def cmd_rota(self) -> str:
+        data = self._tailscale_status(TAILSCALE_TIMEOUT_SECONDS)
+        if data is None:
+            return "🗺️ Tailscale (/rota): indisponível (tailscale status --json falhou ou expirou)."
+        return format_tailscale_route_report(data)
 
     def cmd_hoje(self) -> tuple[str, dict[str, Any] | None]:
         snap = self._health()
@@ -446,6 +803,20 @@ class CommandHandler:
                 done_cnt = sum(1 for j in jobs if j.get("status") == "done")
                 active_cnt = sum(1 for j in jobs if j.get("status") in ("queued", "running"))
                 lines.append(f"- Downloads: {active_cnt} ativo(s)/fila, {done_cnt} concluído(s) recente(s)")
+
+        today_utc = datetime.fromtimestamp(self._clock(), tz=timezone.utc).date()
+        warranties = query_homebox_warranties(
+            self._homebox_db_path,
+            days_ahead=WARRANTY_DAYS_AHEAD,
+            today=today_utc,
+        )
+        if warranties:
+            lines.append(f"🛡️ Garantias (≤{WARRANTY_DAYS_AHEAD}d):")
+            for item in warranties[:5]:
+                days_left = item["days_left"]
+                when = "hoje" if days_left == 0 else f"{days_left}d"
+                lines.append(f"• {item['name']} — vence em {when} ({item['expires']})")
+            lines.append(f"  {HOMEBOX_URL}")
 
         edition = find_latest_sunday_edition(self._sunday_dir)
         buttons: list[list[dict[str, str]]] = []

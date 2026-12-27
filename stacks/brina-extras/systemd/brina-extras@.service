@@ -1,0 +1,24 @@
+[Unit]
+Description=BRINA Extras Docker Compose service (%i)
+After=docker.service network-online.target local-fs.target
+Wants=network-online.target
+Requires=docker.service
+ConditionPathExists=/opt/brina-extras/docker-compose.yml
+ConditionPathExists=/etc/default/brina-extras
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/brina-extras
+EnvironmentFile=/etc/default/brina-extras
+ExecStartPre=/usr/bin/docker compose --env-file /etc/default/brina-extras -f /opt/brina-extras/docker-compose.yml config --quiet
+ExecStart=/usr/bin/docker compose --env-file /etc/default/brina-extras -f /opt/brina-extras/docker-compose.yml up --no-deps --force-recreate %i
+ExecStop=/usr/bin/docker compose --env-file /etc/default/brina-extras -f /opt/brina-extras/docker-compose.yml stop -t 20 %i
+Restart=on-failure
+RestartSec=15s
+TimeoutStartSec=120s
+TimeoutStopSec=45s
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

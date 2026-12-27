@@ -13,10 +13,16 @@ import threading
 import time
 from typing import Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 DATA_MOUNT = Path("/srv/dados")
+COPYPARTY_BASE_URL = "https://files.home.gabrielbrina.com.br"
+COPYPARTY_ROOT_MAP: tuple[tuple[str, str], ...] = (
+    ("midia/filmes", "filmes"),
+    ("midia/series", "series"),
+    ("compartilhado/telegram/x", "telegram/x"),
+)
 DEFAULT_GDOWN_BIN = Path("/opt/samsung-homelab-bot/.venv/bin/gdown")
 DEFAULT_YTDLP_BIN = Path("/usr/local/bin/yt-dlp")
 X_DOWNLOAD_SUBDIR = "compartilhado/telegram/x"
@@ -74,6 +80,32 @@ def is_series_request(text: str) -> bool:
 def resolve_destination(text: str, data_mount: Path = DATA_MOUNT) -> Path:
     subdir = "midia/series" if is_series_request(text) else "midia/filmes"
     return data_mount / subdir
+
+
+def build_copyparty_url(
+    path: Path,
+    *,
+    data_mount: Path = DATA_MOUNT,
+    base_url: str = COPYPARTY_BASE_URL,
+) -> str | None:
+    """Build a private Tailscale Copyparty URL for a file or folder under allowed media roots."""
+    try:
+        rel = path.relative_to(data_mount)
+    except ValueError:
+        try:
+            rel = path.resolve(strict=False).relative_to(data_mount.resolve(strict=False))
+        except ValueError:
+            return None
+    rel_parts = rel.parts
+    for local_prefix, public_prefix in COPYPARTY_ROOT_MAP:
+        prefix_parts = tuple(local_prefix.split("/"))
+        if rel_parts[: len(prefix_parts)] == prefix_parts:
+            tail = [quote(part, safe="") for part in rel_parts[len(prefix_parts) :]]
+            clean_base = base_url.rstrip("/")
+            if tail:
+                return f"{clean_base}/{public_prefix}/{'/'.join(tail)}"
+            return f"{clean_base}/{public_prefix}/"
+    return None
 
 
 def sanitize_filename(name: str, fallback: str = "download.bin") -> str:
@@ -716,12 +748,18 @@ class DownloadInbox:
                     self._state.update_download_job(job_id, status="done", result="0 arquivos")
                     _report(f"⚠️ #{job_id} Gofile {target}: nenhum arquivo encontrado.", active=False)
                     return
-                names = "\n".join(f"• {p.name}" for p in files[:10])
+                lines_out: list[str] = []
+                for p in files[:10]:
+                    cp_url = build_copyparty_url(p, data_mount=self._data_mount)
+                    if cp_url:
+                        lines_out.append(f"• {p.name}\n  {cp_url}")
+                    else:
+                        lines_out.append(f"• {p.name}")
                 self._state.update_download_job(job_id, status="done", result=f"{len(files)} arquivo(s)")
                 _report(
                     f"✅ #{job_id} Gofile concluído ({len(files)} arquivo(s)) em {dest}!\n"
-                    f"{names}\n"
-                    "O Jellyfin detectará os arquivos em breve.",
+                    + "\n".join(lines_out)
+                    + "\nO Jellyfin detectará os arquivos em breve.",
                     active=False,
                 )
             elif kind == "gdrive":
@@ -733,9 +771,11 @@ class DownloadInbox:
                     on_proc=self._set_active_proc,
                 )
                 self._state.update_download_job(job_id, status="done", result="concluído")
+                cp_url = build_copyparty_url(dest, data_mount=self._data_mount)
+                cp_line = f"\nDownload rápido (Tailscale): {cp_url}" if cp_url else ""
                 _report(
                     f"✅ #{job_id} Google Drive concluído!\n"
-                    f"Salvo em {dest}.\n"
+                    f"Salvo em {dest}.{cp_line}\n"
                     "O Jellyfin detectará os arquivos em breve.",
                     active=False,
                 )
@@ -755,7 +795,11 @@ class DownloadInbox:
                 for fpath in files:
                     size_bytes = fpath.stat().st_size
                     size_txt = _format_size(size_bytes)
-                    summary_lines.append(f"• {fpath.name} ({size_txt})")
+                    cp_url = build_copyparty_url(fpath, data_mount=self._data_mount)
+                    entry = f"• {fpath.name} ({size_txt})"
+                    if cp_url:
+                        entry += f"\n  {cp_url}"
+                    summary_lines.append(entry)
                     if (
                         self._send_video is not None
                         and fpath.suffix.lower() == ".mp4"
@@ -765,7 +809,7 @@ class DownloadInbox:
                             self._send_video(fpath, f"🎬 {fpath.name} ({size_txt})")
                         except Exception as exc:
                             logging.warning("Failed to send X video back on Telegram: %s", exc)
-                self._state.update_download_job(job_id, status="done", result=summary_lines[0][:200])
+                self._state.update_download_job(job_id, status="done", result=summary_lines[0].splitlines()[0][:200])
                 _report(
                     f"✅ #{job_id} Vídeo do X concluído!\n"
                     + "\n".join(summary_lines)

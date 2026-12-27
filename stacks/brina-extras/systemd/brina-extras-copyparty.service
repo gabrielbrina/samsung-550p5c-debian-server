@@ -1,0 +1,28 @@
+[Unit]
+Description=BRINA Extras Copyparty (read-only /srv/dados file browser)
+After=docker.service network-online.target srv-dados.mount
+Wants=network-online.target
+Requires=docker.service
+RequiresMountsFor=/srv/dados
+AssertPathIsMountPoint=/srv/dados
+BindsTo=srv-dados.mount
+ConditionPathExists=/opt/brina-extras/docker-compose.yml
+ConditionPathExists=/opt/brina-extras/copyparty.conf
+ConditionPathExists=/etc/default/brina-extras
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/brina-extras
+EnvironmentFile=/etc/default/brina-extras
+ExecStartPre=/usr/bin/docker compose --env-file /etc/default/brina-extras -f /opt/brina-extras/docker-compose.yml config --quiet
+ExecStart=/usr/bin/docker compose --env-file /etc/default/brina-extras -f /opt/brina-extras/docker-compose.yml up --no-deps --force-recreate copyparty
+ExecStop=/usr/bin/docker compose --env-file /etc/default/brina-extras -f /opt/brina-extras/docker-compose.yml stop -t 20 copyparty
+Restart=on-failure
+RestartSec=15s
+TimeoutStartSec=120s
+TimeoutStopSec=45s
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

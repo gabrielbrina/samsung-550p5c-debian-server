@@ -8,6 +8,7 @@ import unittest
 
 from downloads import (
     DownloadInbox,
+    build_copyparty_url,
     build_gdown_argv,
     build_ytdlp_argv,
     extract_gdrive_urls,
@@ -194,6 +195,26 @@ class TestDownloads(unittest.TestCase):
             self.assertIsNotNone(markup)
             assert markup is not None
             self.assertTrue(markup["inline_keyboard"][0][0]["callback_data"].startswith("dl:cancel:"))
+
+    def test_build_copyparty_url(self) -> None:
+        self.assertEqual(
+            build_copyparty_url(Path("/srv/dados/midia/filmes/Meu Filme (2026).mkv")),
+            "https://files.home.gabrielbrina.com.br/filmes/Meu%20Filme%20%282026%29.mkv",
+        )
+        self.assertEqual(
+            build_copyparty_url(Path("/srv/dados/midia/series/Série/Ep 01.mkv")),
+            "https://files.home.gabrielbrina.com.br/series/S%C3%A9rie/Ep%2001.mkv",
+        )
+        self.assertEqual(
+            build_copyparty_url(Path("/srv/dados/compartilhado/telegram/x/user_12345.mp4")),
+            "https://files.home.gabrielbrina.com.br/telegram/x/user_12345.mp4",
+        )
+        self.assertEqual(
+            build_copyparty_url(Path("/srv/dados/midia/filmes")),
+            "https://files.home.gabrielbrina.com.br/filmes/",
+        )
+        self.assertIsNone(build_copyparty_url(Path("/etc/passwd")))
+        self.assertIsNone(build_copyparty_url(Path("/srv/dados/outro/secret.txt")))
 
 
 if __name__ == "__main__":
