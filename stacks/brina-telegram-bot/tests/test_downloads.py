@@ -1149,26 +1149,29 @@ class TestDownloads(unittest.TestCase):
 
         batch1 = select_topic_batch(msgs, mode="videos_zips", limit=10, already_done_ids=set())
         batch1_ids = [m["id"] for m in batch1]
-        self.assertEqual(batch1_ids, [101 + i for i in range(10)] + [500, 501])
+        self.assertEqual(batch1_ids, [101 + i for i in range(10)] + [500, 501, 600])
 
         done_after_1 = set(batch1_ids)
         batch2 = select_topic_batch(msgs, mode="videos_zips", limit=20, already_done_ids=done_after_1)
         batch2_ids = [m["id"] for m in batch2]
-        # Strictly videos 11..20 (skips 1..10 and already-downloaded zips!)
+        # Strictly videos 11..20 (skips 1..10, already-downloaded zips, and pdf!)
         self.assertEqual(batch2_ids, [111 + i for i in range(10)])
 
-        # New zip added later gets picked up by zips_only and videos_zips
-        msgs_with_new_zip = list(msgs) + [{"id": 700, "file": "Bonus.zip"}]
+        # New zip and new epub added later get picked up by zips_only and videos_zips
+        msgs_with_new_files = list(msgs) + [
+            {"id": 700, "file": "Bonus.zip"},
+            {"id": 701, "file": "Apostila.epub"},
+        ]
         zips_only = select_topic_batch(
-            msgs_with_new_zip,
+            msgs_with_new_files,
             mode="zips_only",
             already_done_ids=done_after_1,
         )
-        self.assertEqual([m["id"] for m in zips_only], [700])
+        self.assertEqual([m["id"] for m in zips_only], [700, 701])
 
-        done_after_2 = done_after_1 | set(batch2_ids) | {700}
-        remaining_all = select_topic_batch(msgs_with_new_zip, mode="all", already_done_ids=done_after_2)
-        self.assertEqual([m["id"] for m in remaining_all], [121, 122, 123, 124, 125, 600])
+        done_after_2 = done_after_1 | set(batch2_ids) | {700, 701}
+        remaining_all = select_topic_batch(msgs_with_new_files, mode="all", already_done_ids=done_after_2)
+        self.assertEqual([m["id"] for m in remaining_all], [121, 122, 123, 124, 125])
 
     def test_download_telegram_topic_filtered_json_and_incremental_tracking(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1224,9 +1227,9 @@ class TestDownloads(unittest.TestCase):
             self.assertEqual(ctx.exception.inventory["zips"], 2)
             self.assertEqual(ctx.exception.inventory["others"], 1)
             self.assertEqual(ctx.exception.requested_limit, 10)
-            self.assertEqual(ctx.exception.selected_count, 12)
+            self.assertEqual(ctx.exception.selected_count, 13)
 
-            # 2) Execute batch 1: videos 1..10 + 2 zips
+            # 2) Execute batch 1: videos 1..10 + 2 zips + 1 pdf
             with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_run):
                 download_telegram_via_tdl(
                     "https://t.me/c/2453023315/10333",
@@ -1241,11 +1244,11 @@ class TestDownloads(unittest.TestCase):
             self.assertEqual(len(filtered_payloads), 1)
             self.assertEqual(
                 [m["id"] for m in filtered_payloads[0]["messages"]],
-                [201 + i for i in range(10)] + [301, 302],
+                [201 + i for i in range(10)] + [301, 302, 400],
             )
             self.assertEqual(
                 store.get_topic_downloaded_ids("2453023315", "10333"),
-                set([201 + i for i in range(10)] + [301, 302]),
+                set([201 + i for i in range(10)] + [301, 302, 400]),
             )
 
             # 3) Re-run limit=10 -> 0 remaining, tdl dl -f NOT called

@@ -654,8 +654,8 @@ def select_topic_batch(
     """Select topic messages to download in chronological order, skipping already_done_ids.
 
     Modes:
-      - "videos_zips": first `limit` videos (chronological) PLUS all zips, minus already_done_ids.
-      - "zips_only": all zips, minus already_done_ids.
+      - "videos_zips": first `limit` videos (chronological) PLUS all zips and others, minus already_done_ids.
+      - "zips_only": all zips and others, minus already_done_ids.
       - "all": all messages, minus already_done_ids.
     """
     sorted_msgs = sort_topic_messages(messages)
@@ -665,14 +665,14 @@ def select_topic_batch(
         selected_videos = videos[:limit] if (limit is not None and limit >= 0) else videos
         target_ids = {int(m["id"]) for m in selected_videos}  # type: ignore[arg-type]
         for m in sorted_msgs:
-            if classify_topic_message_file(str(m.get("file") or "")) == "zips":
+            if classify_topic_message_file(str(m.get("file") or "")) in ("zips", "others"):
                 target_ids.add(int(m["id"]))  # type: ignore[arg-type]
         return [m for m in sorted_msgs if int(m["id"]) in target_ids and int(m["id"]) not in done]  # type: ignore[arg-type]
     if mode == "zips_only":
         return [
             m
             for m in sorted_msgs
-            if classify_topic_message_file(str(m.get("file") or "")) == "zips"
+            if classify_topic_message_file(str(m.get("file") or "")) in ("zips", "others")
             and int(m["id"]) not in done  # type: ignore[arg-type]
         ]
     if mode == "all":
@@ -2608,19 +2608,19 @@ class DownloadInbox:
 
         if action == "zips":
             mode, limit = "zips_only", None
-            label = "só todos os ZIPs"
+            label = "só ZIPs/arquivos"
         elif action == "all":
             mode, limit = "all", None
             label = f"tudo restante ({count} arquivos no tópico)"
         elif valid_video_batch:
             mode, limit = "videos_zips", int(action[1:])
-            label = f"até {limit} vídeos + ZIPs"
+            label = f"até {limit} vídeos + arquivos"
         else:
             mode = str(payload.get("mode") or "all")
             raw_lim = payload.get("limit")
             limit = int(raw_lim) if type(raw_lim) is int and raw_lim >= 0 else None
             label = (
-                f"vídeos 1..{limit} + ZIPs"
+                f"vídeos 1..{limit} + arquivos"
                 if (mode == "videos_zips" and limit is not None)
                 else f"{count} arquivos"
             )
@@ -2947,17 +2947,19 @@ class DownloadInbox:
             inv = exc.inventory
             inv_text = format_topic_inventory(inv)
             zips_count = int(inv.get("zips", 0))
+            others_count = int(inv.get("others", 0))
+            extras_count = zips_count + others_count
             done_videos = int(inv.get("done_videos", 0))
             if exc.requested_limit is not None and exc.selected_count == 0:
                 self._state.update_download_job(
                     job_id,
                     status="done",
-                    result=f"vídeos 1..{exc.requested_limit} + ZIPs já baixados",
+                    result=f"vídeos 1..{exc.requested_limit} + arquivos já baixados",
                 )
                 _report(
                     f"✅ #{job_id} Tópico t.me/c/{exc.chat_id}/{exc.topic_id}\n"
                     f"{inv_text}\n"
-                    f"Os vídeos 1..{exc.requested_limit} e todos os ZIPs já foram baixados!",
+                    f"Os vídeos 1..{exc.requested_limit} e todos os arquivos (ZIPs/outros) já foram baixados!",
                     active=False,
                 )
                 return
@@ -2980,7 +2982,7 @@ class DownloadInbox:
                     "inline_keyboard": [
                         [
                             {
-                                "text": f"✅ Baixar vídeos 1..{exc.requested_limit} + {zips_count} ZIPs",
+                                "text": f"✅ Baixar vídeos 1..{exc.requested_limit} + {extras_count} arquivo(s)",
                                 "callback_data": f"tgtopic:ok:{action_id}",
                             },
                             {
@@ -3004,19 +3006,19 @@ class DownloadInbox:
                 else:
                     step1 = 10
                     step2 = 20
-                    label1 = "🎬 Até 10 vídeos + ZIPs"
-                    label2 = "🎬 Até 20 vídeos + ZIPs"
+                    label1 = "🎬 Até 10 vídeos + arquivos"
+                    label2 = "🎬 Até 20 vídeos + arquivos"
                 kb_rows: list[list[dict[str, str]]] = [
                     [
                         {"text": label1, "callback_data": f"tgtopic:v{step1}:{action_id}"},
                         {"text": label2, "callback_data": f"tgtopic:v{step2}:{action_id}"},
                     ]
                 ]
-                if zips_count > 0:
+                if extras_count > 0:
                     kb_rows.append(
                         [
                             {
-                                "text": f"📦 Só todos os ZIPs ({zips_count})",
+                                "text": f"📦 Só ZIPs/arquivos ({extras_count})",
                                 "callback_data": f"tgtopic:zips:{action_id}",
                             }
                         ]
