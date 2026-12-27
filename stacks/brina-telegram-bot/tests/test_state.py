@@ -131,6 +131,45 @@ class TestStateStore(unittest.TestCase):
         self.assertEqual(status_e, "expired")
         self.assertIsNone(payload_e)
 
+    def test_kv_meta_and_mtproto_cooldown(self) -> None:
+        self.assertIsNone(self.store.get_meta("missing"))
+        self.store.set_meta("k1", "v1")
+        self.assertEqual(self.store.get_meta("k1"), "v1")
+        self.store.set_meta("k1", "v2")
+        self.assertEqual(self.store.get_meta("k1"), "v2")
+
+        self.assertEqual(self.store.mtproto_cooldown_remaining(), 0)
+        self.store.set_mtproto_cooldown_until(self.now + 300.0)
+        self.assertEqual(self.store.mtproto_cooldown_remaining(), 300)
+        self.now += 299.2
+        self.assertEqual(self.store.mtproto_cooldown_remaining(), 1)
+        self.now += 2.0
+        self.assertEqual(self.store.mtproto_cooldown_remaining(), 0)
+
+    def test_telegram_topics_replace_lookup_search(self) -> None:
+        count = self.store.replace_telegram_topics(
+            [
+                ("2453023315", "Acervo Dev", "100", "Python Completo"),
+                ("2453023315", "Acervo Dev", "200", "Rust 100% Prático"),
+                ("999", "Livros", "10", "Docker & Kubernetes"),
+            ]
+        )
+        self.assertEqual(count, 3)
+        self.assertEqual(self.store.count_telegram_topics(), 3)
+
+        # Lookup works with or without -100 prefix
+        hit = self.store.lookup_telegram_topic("-1002453023315", "100")
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit["topic_title"], "Python Completo")
+        self.assertIsNone(self.store.lookup_telegram_topic("2453023315", "9999"))
+
+        # LIKE search escapes '%' literally
+        self.assertEqual(len(self.store.search_telegram_topics("python")), 1)
+        self.assertEqual(len(self.store.search_telegram_topics("100%")), 1)
+        self.assertEqual(len(self.store.search_telegram_topics("acervo", limit=8)), 2)
+        self.assertEqual(self.store.search_telegram_topics("   "), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -63,6 +64,30 @@ class StateStore:
                     value TEXT NOT NULL
                 );
                 """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kv_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telegram_topics (
+                    chat_id TEXT NOT NULL,
+                    chat_title TEXT NOT NULL,
+                    topic_id TEXT NOT NULL,
+                    topic_title TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (chat_id, topic_id)
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_telegram_topics_title ON telegram_topics(topic_title);"
             )
             conn.execute(
                 """
@@ -163,6 +188,146 @@ class StateStore:
         except Exception:
             conn.execute("ROLLBACK;")
             raise
+        finally:
+            conn.close()
+
+    def get_meta(self, key: str) -> str | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT value FROM kv_meta WHERE key = ?;",
+                (key,),
+            ).fetchone()
+            return str(row["value"]) if row is not None else None
+        finally:
+            conn.close()
+
+    def set_meta(self, key: str, value: str) -> None:
+        now = self._clock()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO kv_meta(key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at;
+                """,
+                (key, str(value), now),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def get_mtproto_cooldown_until(self) -> float:
+        raw = self.get_meta("mtproto_cooldown_until")
+        if raw is None:
+            return 0.0
+        try:
+            return float(raw)
+        except ValueError:
+            return 0.0
+
+    def set_mtproto_cooldown_until(self, until_ts: float) -> None:
+        self.set_meta("mtproto_cooldown_until", f"{float(until_ts):.3f}")
+
+    def mtproto_cooldown_remaining(self) -> int:
+        remaining = self.get_mtproto_cooldown_until() - self._clock()
+        if remaining <= 0:
+            return 0
+        return int(math.ceil(remaining))
+
+    def replace_telegram_topics(self, rows: list[tuple[str, str, str, str]]) -> int:
+        """Replace cached forum topics atomically. Each row is (chat_id, chat_title, topic_id, topic_title)."""
+        now = self._clock()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("DELETE FROM telegram_topics;")
+            conn.executemany(
+                """
+                INSERT INTO telegram_topics(chat_id, chat_title, topic_id, topic_title, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, topic_id) DO UPDATE SET
+                    chat_title = excluded.chat_title,
+                    topic_title = excluded.topic_title,
+                    updated_at = excluded.updated_at;
+                """,
+                [(str(cid), str(ct), str(tid), str(tt), now) for cid, ct, tid, tt in rows],
+            )
+            conn.execute("COMMIT;")
+            return len(rows)
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def count_telegram_topics(self) -> int:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM telegram_topics;").fetchone()
+            return int(row["cnt"]) if row is not None else 0
+        finally:
+            conn.close()
+
+    def lookup_telegram_topic(self, chat_id: str, topic_id: str) -> dict[str, str] | None:
+        clean_chat = str(chat_id).strip()
+        if clean_chat.startswith("-100"):
+            clean_chat = clean_chat[4:]
+        clean_topic = str(topic_id).strip()
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT chat_id, chat_title, topic_id, topic_title
+                FROM telegram_topics
+                WHERE chat_id = ? AND topic_id = ?;
+                """,
+                (clean_chat, clean_topic),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "chat_id": str(row["chat_id"]),
+                "chat_title": str(row["chat_title"]),
+                "topic_id": str(row["topic_id"]),
+                "topic_title": str(row["topic_title"]),
+            }
+        finally:
+            conn.close()
+
+    def search_telegram_topics(self, term: str, *, limit: int = 8) -> list[dict[str, str]]:
+        cleaned = term.strip()
+        if not cleaned:
+            return []
+        escaped = cleaned.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT chat_id, chat_title, topic_id, topic_title
+                FROM telegram_topics
+                WHERE topic_title LIKE ? ESCAPE '\\' OR chat_title LIKE ? ESCAPE '\\'
+                ORDER BY topic_title COLLATE NOCASE ASC, chat_title COLLATE NOCASE ASC
+                LIMIT ?;
+                """,
+                (pattern, pattern, max(1, int(limit))),
+            ).fetchall()
+            return [
+                {
+                    "chat_id": str(r["chat_id"]),
+                    "chat_title": str(r["chat_title"]),
+                    "topic_id": str(r["topic_id"]),
+                    "topic_title": str(r["topic_title"]),
+                }
+                for r in rows
+            ]
         finally:
             conn.close()
 

@@ -18,7 +18,21 @@ from typing import Any, Callable
 from urllib.parse import quote, urlencode, urlsplit
 
 from config import Config
+from downloads import (
+    DATA_MOUNT,
+    DEFAULT_TDL_BIN,
+    DEFAULT_TDL_STORAGE_PATH,
+    MAX_TDL_UPLOAD_BYTES,
+    _format_size,
+    build_copyparty_url,
+    refresh_telegram_catalog,
+    resolve_course_destination,
+    sanitize_course_name,
+    search_local_upload_files,
+)
 from opencode_go import OpenCodeGoClient
+import os
+import tempfile
 
 SUNDAY_EDITION_DIR = Path("/srv/dados/compartilhado/kindle/sunday-edition")
 SUNDAY_STEM_RE = re.compile(r"^BRINA-Sunday-\d{4}-\d{2}-\d{2}$")
@@ -91,6 +105,10 @@ HELP_TEXT = (
     "/gasto <valor> <descrição> — registrar gasto no ezBookkeeping (com confirmação)\n"
     "/curso <nome> [links...] — define pasta ou baixa lista de links t.me/c/... em /srv/dados/midia/cursos/<nome>\n"
     "/deszipar <nome> — extrai .zip/.zip.001/.7z/.rar em /srv/dados/midia/cursos/<nome>/extraido\n"
+    "/catalogo atualizar [force] — indexa tópicos de fóruns no SQLite local (cooldown 24h)\n"
+    "/buscar <termo> — busca tópicos no catálogo local (zero API Telegram)\n"
+    "/continuar — progresso de estudos dos checklists em SilverBullet\n"
+    "/enviar <termo> — envia arquivo local (≤2 GiB) para Mensagens Salvas via tdl up\n"
     "/limpar — remove teclado antigo fixo do chat\n"
     "/go <texto> — perguntar ao OpenCode Go (quando ativado)\n"
     "/help — esta ajuda\n"
@@ -111,6 +129,10 @@ BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "fila", "description": "Downloads ativos e recentes"},
     {"command": "curso", "description": "Baixar links t.me/c/... em pasta de curso"},
     {"command": "deszipar", "description": "Extrair arquivos .zip/.7z/.rar de um curso"},
+    {"command": "catalogo", "description": "Atualizar catálogo local de tópicos (tdl)"},
+    {"command": "buscar", "description": "Buscar tópicos no catálogo local"},
+    {"command": "continuar", "description": "Continuar curso pelo checklist SilverBullet"},
+    {"command": "enviar", "description": "Enviar arquivo local (≤2 GiB) p/ Salvas"},
     {"command": "cinema", "description": "Roleta BRINAFLIX (3 filmes)"},
     {"command": "rota", "description": "Diagnóstico Tailscale (Direct vs DERP)"},
     {"command": "livros", "description": "BrinaBooks, BookOrbit e snapshot diário"},
@@ -801,6 +823,166 @@ def format_brl_cents(cents: int) -> str:
     return f"R$ {reais_fmt},{rem:02d}"
 
 
+_COURSE_CHECKBOX_RE = re.compile(r"^(\s*-\s*\[)([ xX])(\]\s+)(.+?)\s*$")
+
+
+def scan_course_checklists(
+    space_dir: Path,
+    *,
+    data_mount: Path = DATA_MOUNT,
+) -> list[dict[str, Any]]:
+    """Scan <space_dir>/Cursos/*.md for study checklist progress (zero MTProto)."""
+    cursos_dir = space_dir / "Cursos"
+    try:
+        if not cursos_dir.is_dir() or cursos_dir.is_symlink():
+            return []
+        cursos_resolved = cursos_dir.resolve()
+        space_resolved = space_dir.resolve()
+        if cursos_resolved.parent != space_resolved:
+            return []
+        entries = list(cursos_dir.glob("*.md"))
+    except OSError:
+        return []
+
+    results: list[dict[str, Any]] = []
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            resolved = entry.resolve()
+            if resolved.parent != cursos_resolved:
+                continue
+            content = resolved.read_text(encoding="utf-8")
+            mtime = resolved.stat().st_mtime
+        except OSError:
+            continue
+
+        total = 0
+        done = 0
+        next_lesson: str | None = None
+        for line in content.splitlines():
+            m = _COURSE_CHECKBOX_RE.match(line)
+            if not m:
+                continue
+            total += 1
+            if m.group(2).lower() == "x":
+                done += 1
+            elif next_lesson is None:
+                next_lesson = m.group(4).strip()
+
+        if total == 0:
+            continue
+
+        stem = entry.stem
+        course_dir = resolve_course_destination(stem, data_mount=data_mount)
+        cp_url = build_copyparty_url(course_dir, data_mount=data_mount)
+        sb_url = f"{SILVERBULLET_URL}/Cursos/{quote(stem, safe='')}"
+        results.append(
+            {
+                "name": stem,
+                "file": entry.name,
+                "done": done,
+                "total": total,
+                "next_lesson": next_lesson,
+                "copyparty_url": f"{cp_url.rstrip('/')}/" if cp_url else None,
+                "silverbullet_url": sb_url,
+                "mtime": mtime,
+            }
+        )
+
+    # Prioritize in-progress courses first, then incomplete, then most recently modified.
+    results.sort(
+        key=lambda c: (
+            0 if (0 < c["done"] < c["total"]) else (1 if c["done"] < c["total"] else 2),
+            -float(c["mtime"]),
+            c["name"].lower(),
+        )
+    )
+    return results
+
+
+def mark_course_lesson_done(
+    space_dir: Path,
+    filename: str,
+    lesson: str,
+) -> tuple[bool, str]:
+    """Atomically mark a specific `- [ ] <lesson>` line as `- [x]` in Cursos/<filename>."""
+    if not filename or "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".md"):
+        return (False, "Arquivo de checklist inválido.")
+    cursos_dir = space_dir / "Cursos"
+    try:
+        if not cursos_dir.is_dir() or cursos_dir.is_symlink():
+            return (False, "Diretório Cursos não encontrado.")
+        space_resolved = space_dir.resolve()
+        cursos_resolved = cursos_dir.resolve()
+        if cursos_resolved.parent != space_resolved:
+            return (False, "Diretório Cursos inválido.")
+        target = cursos_dir / filename
+        if target.is_symlink() or not target.is_file():
+            return (False, "Checklist não encontrado.")
+        target_resolved = target.resolve()
+        if target_resolved.parent != cursos_resolved:
+            return (False, "Caminho de checklist inválido.")
+        raw = target_resolved.read_text(encoding="utf-8")
+    except OSError as exc:
+        return (False, f"Erro ao ler checklist: {type(exc).__name__}")
+
+    lines = raw.splitlines(keepends=True)
+    updated = False
+    new_lines: list[str] = []
+    done_count = 0
+    total_count = 0
+    for line in lines:
+        nl = "\n" if line.endswith("\n") else ""
+        stripped_line = line[:-1] if nl else line
+        m = _COURSE_CHECKBOX_RE.match(stripped_line)
+        if m:
+            total_count += 1
+            is_x = m.group(2).lower() == "x"
+            item_text = m.group(4).strip()
+            if not updated and not is_x and item_text == lesson.strip():
+                stripped_line = f"{m.group(1)}x{m.group(3)}{m.group(4)}"
+                updated = True
+                is_x = True
+            if is_x:
+                done_count += 1
+        new_lines.append(stripped_line + nl)
+
+    if not updated:
+        return (False, "Aula já concluída ou não encontrada no checklist.")
+
+    # Update header progress line if present.
+    final_lines: list[str] = []
+    for line in new_lines:
+        if line.startswith("Progresso: "):
+            nl = "\n" if line.endswith("\n") else ""
+            final_lines.append(f"Progresso: {done_count}/{total_count} aulas{nl}")
+        else:
+            final_lines.append(line)
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(cursos_resolved),
+            prefix=".chk-",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write("".join(final_lines))
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp_path.replace(target_resolved)
+    except OSError as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        return (False, f"Erro ao salvar checklist: {type(exc).__name__}")
+
+    return (True, f"Aula concluída ({done_count}/{total_count}).")
+
+
 def default_ezbookkeeping_add(
     amount_cents: int,
     description: str,
@@ -850,6 +1032,9 @@ class CommandHandler:
         sunday_dir: Path = SUNDAY_EDITION_DIR,
         movies_dir: Path = MOVIES_DIR,
         homebox_db_path: Path = HOMEBOX_DB_PATH,
+        data_mount: Path = DATA_MOUNT,
+        tdl_bin: Path = DEFAULT_TDL_BIN,
+        tdl_storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
         jellyfin_movies: Callable[[str, int | None, int], list[dict[str, Any]] | None] = default_jellyfin_movies,
         tailscale_status: Callable[[int], dict[str, Any] | None] = default_tailscale_status,
         readeck_save: Callable[[str, list[str], str, int], tuple[bool, str]] = default_readeck_save,
@@ -865,6 +1050,9 @@ class CommandHandler:
         self._sunday_dir = sunday_dir
         self._movies_dir = movies_dir
         self._homebox_db_path = homebox_db_path
+        self._data_mount = data_mount
+        self._tdl_bin = tdl_bin
+        self._tdl_storage_path = tdl_storage_path
         self._jellyfin_movies = jellyfin_movies
         self._tailscale_status = tailscale_status
         self._readeck_save = readeck_save
@@ -908,6 +1096,14 @@ class CommandHandler:
             return ("🧹 Teclado antigo removido. Use /painel ou /help.", {"remove_keyboard": True})
         if raw_cmd == "/deszipar":
             return ("Uso: /deszipar <NomeDoCurso>", None)
+        if raw_cmd == "/catalogo":
+            return (self.cmd_catalogo(arg), None)
+        if raw_cmd == "/buscar":
+            return self.cmd_buscar(arg)
+        if raw_cmd == "/continuar":
+            return self.cmd_continuar()
+        if raw_cmd == "/enviar":
+            return self.cmd_enviar(arg)
         if raw_cmd == "/painel":
             return self.cmd_painel()
         if raw_cmd == "/hoje":
@@ -1138,6 +1334,13 @@ class CommandHandler:
         else:
             lines.append("📰 Sunday Edition: nenhuma edição .done encontrada")
 
+        space_dir = getattr(self._config, "silverbullet_space_dir", Path("/srv/local/silverbullet/space"))
+        courses = scan_course_checklists(space_dir, data_mount=self._data_mount)
+        if courses:
+            top = courses[0]
+            nxt = f" — próxima: {top['next_lesson']}" if top.get("next_lesson") else " (concluído!)"
+            lines.append(f"📚 Estudo: {top['name']} ({top['done']}/{top['total']} aulas){nxt}")
+
         markup = {"inline_keyboard": buttons} if buttons else None
         return ("\n".join(lines), markup)
 
@@ -1360,3 +1563,202 @@ class CommandHandler:
             "Erro ao registrar.",
             f"❌ Falha ao registrar gasto ({amount_txt} — {desc}): {detail}\n{EZBOOKKEEPING_URL}",
         )
+
+    def cmd_catalogo(self, arg: str = "") -> str:
+        tokens = arg.strip().lower().split()
+        if not tokens:
+            count = self._state.count_telegram_topics() if self._state is not None else 0
+            return (
+                f"📚 Catálogo local: {count} tópico(s) indexado(s).\n"
+                "Uso: /catalogo atualizar [force]\n"
+                "Para pesquisar (sem API Telegram): /buscar <termo>"
+            )
+        if tokens[0] != "atualizar":
+            return "Uso: /catalogo atualizar [force]"
+        if self._state is None:
+            return "Estado SQLite indisponível."
+        force = len(tokens) > 1 and tokens[1] == "force"
+        _ok, msg = refresh_telegram_catalog(
+            self._state,
+            tdl_bin=self._tdl_bin,
+            storage_path=self._tdl_storage_path,
+            force=force,
+            clock=self._clock,
+        )
+        return msg
+
+    def cmd_buscar(self, arg: str = "") -> tuple[str, dict[str, Any] | None]:
+        term = arg.strip()
+        if not term:
+            return ("Uso: /buscar <termo>\nBusca apenas no catálogo SQLite local.", None)
+        if self._state is None:
+            return ("Estado SQLite indisponível.", None)
+        matches = self._state.search_telegram_topics(term, limit=8)
+        if not matches:
+            return (
+                f"🔎 Nenhum tópico encontrado para '{term}'.\n"
+                "Se o catálogo estiver vazio ou antigo, rode /catalogo atualizar.",
+                None,
+            )
+
+        lines = [f"🔎 Resultados locais para '{term}' ({len(matches)}):"]
+        buttons: list[list[dict[str, str]]] = []
+        for idx, item in enumerate(matches, start=1):
+            chat_id = item["chat_id"]
+            chat_title = item["chat_title"]
+            topic_id = item["topic_id"]
+            topic_title = item["topic_title"]
+            safe_name = sanitize_course_name(topic_title, fallback="geral")
+            course_dir = resolve_course_destination(safe_name, data_mount=self._data_mount)
+            is_local = course_dir.is_dir()
+            local_tag = " [local]" if is_local else ""
+            lines.append(f"{idx}. {topic_title}{local_tag} — {chat_title}")
+
+            aid = self._state.create_pending_action(
+                "buscar_dl",
+                {
+                    "url": f"https://t.me/c/{chat_id}/{topic_id}",
+                    "course_name": safe_name,
+                    "topic_title": topic_title,
+                },
+                ttl_seconds=3600,
+            )
+            row: list[dict[str, str]] = [
+                {"text": f"⬇️ Baixar #{idx}", "callback_data": f"buscar:dl:{aid}"},
+            ]
+            if is_local:
+                cp_url = build_copyparty_url(course_dir, data_mount=self._data_mount)
+                if cp_url:
+                    row.append({"text": "📂 Local", "url": f"{cp_url.rstrip('/')}/"})
+            buttons.append(row)
+
+        return ("\n".join(lines), {"inline_keyboard": buttons})
+
+    def cmd_continuar(self) -> tuple[str, dict[str, Any] | None]:
+        space_dir = getattr(self._config, "silverbullet_space_dir", Path("/srv/local/silverbullet/space"))
+        courses = scan_course_checklists(space_dir, data_mount=self._data_mount)
+        if not courses:
+            return (
+                "📚 Nenhum checklist de curso encontrado em Cursos/*.md no SilverBullet.\n"
+                "Ao concluir um curso, toque em [📚 Checklist] para gerar um!",
+                None,
+            )
+
+        top = courses[0]
+        lines = [
+            f"📚 Continuar estudando — {top['name']}",
+            f"Progresso: {top['done']}/{top['total']} aulas",
+        ]
+        buttons: list[list[dict[str, str]]] = []
+        row: list[dict[str, str]] = []
+        if top.get("copyparty_url"):
+            row.append({"text": "▶️ Abrir", "url": str(top["copyparty_url"])})
+        if top.get("next_lesson"):
+            lines.append(f"Próxima aula: {top['next_lesson']}")
+            if self._state is not None:
+                aid = self._state.create_pending_action(
+                    "estudo_done",
+                    {"file": top["file"], "lesson": top["next_lesson"]},
+                    ttl_seconds=86400,
+                )
+                row.append({"text": "✅ Concluída", "callback_data": f"estudo:done:{aid}"})
+        else:
+            lines.append("🎉 Todas as aulas concluídas!")
+        row.append({"text": "📋 Checklist", "url": str(top["silverbullet_url"])})
+        if row:
+            buttons.append(row)
+
+        if len(courses) > 1:
+            lines.append("")
+            lines.append("Outros cursos:")
+            for c in courses[1:5]:
+                lines.append(f"• {c['name']}: {c['done']}/{c['total']} aulas")
+
+        return ("\n".join(lines), {"inline_keyboard": buttons} if buttons else None)
+
+    def handle_estudo_done_callback(self, raw_id: str) -> tuple[str, str, dict[str, Any] | None]:
+        if not raw_id.isascii() or not raw_id.isdigit():
+            return ("Ação inválida.", "Ação inválida.", None)
+        if self._state is None:
+            return ("Estado indisponível.", "Estado SQLite indisponível.", None)
+        status, payload = self._state.consume_pending_action(int(raw_id), "estudo_done", new_status="confirmed")
+        if status != "ok" or payload is None:
+            return ("Já processada.", "ℹ️ Esta aula já foi marcada.", None)
+        space_dir = getattr(self._config, "silverbullet_space_dir", Path("/srv/local/silverbullet/space"))
+        ok, msg = mark_course_lesson_done(
+            space_dir,
+            str(payload.get("file", "")),
+            str(payload.get("lesson", "")),
+        )
+        text, markup = self.cmd_continuar()
+        toast = msg if ok else f"Aviso: {msg}"
+        return (toast, text, markup)
+
+    def cmd_enviar(self, arg: str = "") -> tuple[str, dict[str, Any] | None]:
+        term = arg.strip()
+        if not term:
+            return (
+                "Uso: /enviar <termo>\n"
+                "Busca arquivos locais (≤2 GiB) para enviar às Mensagens Salvas via tdl up.",
+                None,
+            )
+        if self._state is None:
+            return ("Estado SQLite indisponível.", None)
+        matches = search_local_upload_files(
+            term,
+            data_mount=self._data_mount,
+            max_results=5,
+            max_bytes=MAX_TDL_UPLOAD_BYTES,
+        )
+        if not matches:
+            return (f"🔎 Nenhum arquivo encontrado para '{term}'.", None)
+
+        if len(matches) == 1:
+            m = matches[0]
+            size_txt = _format_size(int(m["size"]))
+            if m["oversized"]:
+                return (
+                    f"❌ '{m['name']}' ({size_txt}) excede o limite de 2.0 GiB para envio via tdl up.",
+                    None,
+                )
+            aid = self._state.create_pending_action(
+                "enviar_up",
+                {"path": str(m["path"]), "name": str(m["name"]), "size": int(m["size"])},
+                ttl_seconds=600,
+            )
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "📤 Enviar p/ Salvas", "callback_data": f"enviar:ok:{aid}"},
+                        {"text": "❌ Cancelar", "callback_data": f"enviar:no:{aid}"},
+                    ]
+                ]
+            }
+            return (
+                f"📤 Confirmar envio para Mensagens Salvas?\n"
+                f"Arquivo: {m['name']}\n"
+                f"Tamanho: {size_txt}\n"
+                "(Expira em 10 min)",
+                markup,
+            )
+
+        lines = [f"📤 Encontrados {len(matches)} arquivo(s) para '{term}':"]
+        buttons: list[list[dict[str, str]]] = []
+        for idx, m in enumerate(matches, start=1):
+            size_txt = _format_size(int(m["size"]))
+            if m["oversized"]:
+                lines.append(f"{idx}. {m['name']} ({size_txt} — >2 GiB ❌)")
+                continue
+            lines.append(f"{idx}. {m['name']} ({size_txt})")
+            aid = self._state.create_pending_action(
+                "enviar_up",
+                {"path": str(m["path"]), "name": str(m["name"]), "size": int(m["size"])},
+                ttl_seconds=600,
+            )
+            buttons.append(
+                [
+                    {"text": f"📤 Enviar #{idx}", "callback_data": f"enviar:ok:{aid}"},
+                    {"text": "❌ Cancelar", "callback_data": f"enviar:no:{aid}"},
+                ]
+            )
+        return ("\n".join(lines), {"inline_keyboard": buttons} if buttons else None)

@@ -13,16 +13,22 @@ from downloads import (
     DEFAULT_TDL_STORAGE_PATH,
     DownloadError,
     DownloadInbox,
+    FLOODWAIT_DEFAULT_SECONDS,
+    FloodWaitError,
     MAX_QUEUED_JOBS,
+    MAX_TDL_UPLOAD_BYTES,
     MIN_FREE_BYTES_AFTER_EXTRACT,
     TDL_TOPIC_DOWNLOAD_TIMEOUT_SECONDS,
+    TopicConfirmationRequired,
     X_VIDEO_FORMAT,
     YT_VIDEO_FORMAT,
     build_copyparty_url,
     build_gdown_argv,
     build_tdl_argv,
+    build_tdl_chat_ls_argv,
     build_tdl_export_argv,
     build_tdl_file_argv,
+    build_tdl_up_argv,
     build_yt_ytdlp_argv,
     build_ytdlp_argv,
     download_telegram_via_tdl,
@@ -34,6 +40,8 @@ from downloads import (
     extract_x_urls,
     extract_yt_urls,
     find_course_archives,
+    find_missing_split_parts,
+    generate_course_checklist,
     is_geo_block_error,
     is_gofile_download_url,
     is_tdl_invalid_message_error,
@@ -41,14 +49,20 @@ from downloads import (
     parse_7z_slt_output,
     parse_course_command,
     parse_download_requests,
+    parse_floodwait_seconds,
+    parse_tdl_chat_ls_json,
     parse_telegram_private_link,
+    refresh_telegram_catalog,
     resolve_course_destination,
     resolve_destination,
     sanitize_course_name,
     sanitize_filename,
+    search_local_upload_files,
+    upload_telegram_via_tdl,
     validate_archive_entry_path,
     validate_gdrive_url,
     validate_telegram_url,
+    validate_upload_path,
     validate_x_url,
     validate_yt_url,
 )
@@ -789,6 +803,297 @@ class TestDownloads(unittest.TestCase):
             self.assertEqual(jobs[0]["kind"], "unzip")
             self.assertEqual(jobs[0]["url"], "Docker 2026")
             self.assertEqual(jobs[0]["dest"], str(course_dir / "extraido"))
+
+    def test_floodwait_parse_persist_and_fail_fast(self) -> None:
+        self.assertIsNone(parse_floodwait_seconds("connection reset by peer"))
+        self.assertEqual(parse_floodwait_seconds("RPC error 420: FLOOD_WAIT_125"), 125)
+        self.assertEqual(parse_floodwait_seconds("FloodWait(42)"), 42)
+        self.assertEqual(parse_floodwait_seconds("Please retry after 90 seconds"), 90)
+        self.assertEqual(parse_floodwait_seconds("FloodWait without number"), FLOODWAIT_DEFAULT_SECONDS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = [1_766_800_000.0]
+            store = StateStore(root / "state.db", clock=lambda: now[0])
+            fake_bin = root / "tdl"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_storage = root / "tdl-session"
+            fake_storage.mkdir()
+            dest = root / "cursos" / "Test"
+
+            calls = 0
+
+            def fake_flood(*_args: object, **_kwargs: object) -> tuple[int, str, str]:
+                nonlocal calls
+                calls += 1
+                return (1, "", "Error: FLOOD_WAIT_180")
+
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_flood):
+                with self.assertRaises(FloodWaitError) as ctx:
+                    download_telegram_via_tdl(
+                        "https://t.me/c/123/4",
+                        dest,
+                        state=store,
+                        tdl_bin=fake_bin,
+                        storage_path=fake_storage,
+                        clock=lambda: now[0],
+                    )
+            self.assertEqual(ctx.exception.wait_seconds, 180)
+            self.assertEqual(calls, 1)
+            self.assertEqual(store.mtproto_cooldown_remaining(), 180)
+
+            # Subsequent call must fail-fast WITHOUT invoking subprocess
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_flood):
+                with self.assertRaises(FloodWaitError):
+                    download_telegram_via_tdl(
+                        "https://t.me/c/123/5",
+                        dest,
+                        state=store,
+                        tdl_bin=fake_bin,
+                        storage_path=fake_storage,
+                        clock=lambda: now[0],
+                    )
+            self.assertEqual(calls, 1)
+
+    def test_download_telegram_topic_multi_file_requires_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            fake_bin = root / "tdl"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_storage = root / "tdl-session"
+            fake_storage.mkdir()
+            dest = root / "cursos" / "Multi"
+
+            def fake_run(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+                if "dl" in argv and "-u" in argv:
+                    return (1, "", "Error: invalid message 10333")
+                if "chat" in argv and "export" in argv:
+                    out_path = Path(argv[argv.index("-o") + 1])
+                    out_path.write_text(
+                        json.dumps({"id": 2453023315, "messages": [{"id": 1}, {"id": 2}, {"id": 3}]}),
+                        encoding="utf-8",
+                    )
+                    return (0, "", "")
+                if "dl" in argv and "-f" in argv:
+                    (dest / "Aula 01.mp4").write_bytes(b"ok")
+                    return (0, "", "")
+                raise AssertionError(argv)
+
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_run):
+                with self.assertRaises(TopicConfirmationRequired) as ctx:
+                    download_telegram_via_tdl(
+                        "https://t.me/c/2453023315/10333",
+                        dest,
+                        state=store,
+                        tdl_bin=fake_bin,
+                        storage_path=fake_storage,
+                    )
+            self.assertEqual(ctx.exception.file_count, 3)
+
+            # confirm_topic=True proceeds
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_run):
+                files = download_telegram_via_tdl(
+                    "https://t.me/c/2453023315/10333",
+                    dest,
+                    state=store,
+                    confirm_topic=True,
+                    tdl_bin=fake_bin,
+                    storage_path=fake_storage,
+                )
+            self.assertEqual([p.name for p in files], ["Aula 01.mp4"])
+
+            # DownloadInbox callback confirm/cancel
+            inbox = DownloadInbox(state=store, data_mount=root, ismount=lambda _p: True)
+            aid_ok = store.create_pending_action(
+                "tg_topic",
+                {"url": "https://t.me/c/2453023315/10333", "dest": str(dest), "count": 3},
+                ttl_seconds=600,
+            )
+            toast, edited, markup = inbox.handle_topic_confirm_callback("ok", str(aid_ok))
+            self.assertIn("fila", toast.lower())
+            self.assertIn("3 arquivos", edited)
+            self.assertIsNotNone(markup)
+            jobs = store.list_download_jobs(limit=5)
+            self.assertEqual(jobs[0]["kind"], "telegram_topic")
+
+            aid_no = store.create_pending_action(
+                "tg_topic",
+                {"url": "https://t.me/c/2453023315/10334", "dest": str(dest), "count": 5},
+                ttl_seconds=600,
+            )
+            toast_n, edited_n, markup_n = inbox.handle_topic_confirm_callback("no", str(aid_no))
+            self.assertIn("cancel", toast_n.lower())
+            self.assertIn("cancelado", edited_n.lower())
+            self.assertIsNone(markup_n)
+
+    def test_parse_tdl_chat_ls_json_and_catalog_refresh_cooldown(self) -> None:
+        sample_json = json.dumps(
+            [
+                {
+                    "id": -1002453023315,
+                    "visible_name": "Cursos Tech",
+                    "topics": [
+                        {"id": 10333, "title": "Python 2026"},
+                        {"id": 10400, "title": "Docker Master"},
+                    ],
+                },
+                {
+                    "id": 123456,
+                    "title": "Sem Tópicos",
+                },
+            ]
+        )
+        rows = parse_tdl_chat_ls_json(sample_json)
+        self.assertEqual(
+            rows,
+            [
+                ("2453023315", "Cursos Tech", "10333", "Python 2026"),
+                ("2453023315", "Cursos Tech", "10400", "Docker Master"),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = [1_766_800_000.0]
+            store = StateStore(root / "state.db", clock=lambda: now[0])
+            fake_bin = root / "tdl"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_storage = root / "tdl-session"
+            fake_storage.mkdir()
+            calls: list[list[str]] = []
+
+            def fake_ls(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+                calls.append(argv)
+                return (0, sample_json, "")
+
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_ls):
+                ok1, msg1 = refresh_telegram_catalog(
+                    store, tdl_bin=fake_bin, storage_path=fake_storage, clock=lambda: now[0]
+                )
+            self.assertTrue(ok1)
+            self.assertIn("2 tópico(s)", msg1)
+            self.assertEqual(calls[0], build_tdl_chat_ls_argv(fake_bin, storage_path=fake_storage))
+
+            # Second call within 24h blocked by cooldown
+            now[0] += 3600.0
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_ls):
+                ok2, msg2 = refresh_telegram_catalog(
+                    store, tdl_bin=fake_bin, storage_path=fake_storage, clock=lambda: now[0]
+                )
+            self.assertFalse(ok2)
+            self.assertIn("24h", msg2)
+            self.assertEqual(len(calls), 1)
+
+            # force=True bypasses 24h cooldown
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_ls):
+                ok3, _msg3 = refresh_telegram_catalog(
+                    store, tdl_bin=fake_bin, storage_path=fake_storage, force=True, clock=lambda: now[0]
+                )
+            self.assertTrue(ok3)
+            self.assertEqual(len(calls), 2)
+
+    def test_generate_course_checklist_preserves_completed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / "dados"
+            space = Path(tmp) / "space"
+            course_dir = mount / "midia" / "cursos" / "Python 2026"
+            (course_dir / "extraido").mkdir(parents=True)
+            (course_dir / "extraido" / "01-intro.mp4").write_bytes(b"v1")
+            (course_dir / "extraido" / "02-loops.mp4").write_bytes(b"v2")
+            (course_dir / "modulo.zip.001").write_bytes(b"p1")
+            space.mkdir()
+
+            self.assertEqual(find_missing_split_parts(course_dir), ["modulo.zip.001 (falta modulo.zip.002)"])
+
+            # Pre-existing checklist with 01-intro.mp4 checked
+            cursos_md = space / "Cursos"
+            cursos_md.mkdir()
+            (cursos_md / "Python 2026.md").write_text(
+                "# Python 2026\n\n## Aulas\n- [x] extraido/01-intro.mp4\n- [ ] extraido/02-loops.mp4\n",
+                encoding="utf-8",
+            )
+            # Add a new lesson and re-generate
+            (course_dir / "extraido" / "03-funcoes.mp4").write_bytes(b"v3")
+
+            target, done_c, total_c = generate_course_checklist(space, "Python 2026", data_mount=mount)
+            self.assertEqual(done_c, 1)
+            self.assertEqual(total_c, 4)  # 3 mp4 + 1 zip.001
+            text = target.read_text(encoding="utf-8")
+            self.assertIn("- [x] extraido/01-intro.mp4", text)
+            self.assertIn("- [ ] extraido/02-loops.mp4", text)
+            self.assertIn("- [ ] extraido/03-funcoes.mp4", text)
+            self.assertIn("Progresso: 1/4 aulas", text)
+
+    def test_upload_guards_symlink_traversal_size_and_tdl_up_argv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / "dados"
+            cursos = mount / "midia" / "cursos" / "Python"
+            cursos.mkdir(parents=True)
+            ok_file = cursos / "aula_final.mp4"
+            ok_file.write_bytes(b"0123456789")
+
+            outside = Path(tmp) / "secret.txt"
+            outside.write_bytes(b"secret")
+            sym_file = cursos / "evil_link.mp4"
+            sym_file.symlink_to(outside)
+
+            # Allowed path passes
+            self.assertEqual(validate_upload_path(ok_file, data_mount=mount), ok_file.resolve())
+
+            # Symlink & outside path rejected
+            with self.assertRaises(DownloadError):
+                validate_upload_path(sym_file, data_mount=mount)
+            with self.assertRaises(DownloadError):
+                validate_upload_path(outside, data_mount=mount)
+            with self.assertRaises(DownloadError):
+                validate_upload_path(ok_file, data_mount=mount, max_bytes=5)
+
+            # Search excludes symlinks and flags oversized
+            found = search_local_upload_files("mp4", data_mount=mount, max_bytes=MAX_TDL_UPLOAD_BYTES)
+            self.assertEqual([m["name"] for m in found], ["aula_final.mp4"])
+            self.assertFalse(found[0]["oversized"])
+
+            # Verify exact tdl up argv
+            fake_bin = Path(tmp) / "tdl"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_storage = Path(tmp) / "tdl-session"
+            fake_storage.mkdir()
+            self.assertEqual(
+                build_tdl_up_argv(fake_bin, ok_file, storage_path=fake_storage),
+                [
+                    str(fake_bin),
+                    "--storage",
+                    f"type=file,path={fake_storage}",
+                    "up",
+                    "-p",
+                    str(ok_file),
+                    "-t",
+                    "2",
+                    "-l",
+                    "1",
+                ],
+            )
+
+            store = StateStore(Path(tmp) / "state.db")
+            captured: list[list[str]] = []
+
+            def fake_up(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+                captured.append(argv)
+                return (0, "ok", "")
+
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_up):
+                uploaded = upload_telegram_via_tdl(
+                    ok_file,
+                    data_mount=mount,
+                    state=store,
+                    tdl_bin=fake_bin,
+                    storage_path=fake_storage,
+                )
+            self.assertEqual(uploaded, ok_file.resolve())
+            self.assertEqual(captured[0][3], "up")
+            self.assertIn("-t", captured[0])
+            self.assertIn("-l", captured[0])
 
 
 if __name__ == "__main__":

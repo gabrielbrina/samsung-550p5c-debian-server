@@ -421,6 +421,10 @@ class TestCommands(unittest.TestCase):
         self.assertIn("/salvar", HELP_TEXT)
         self.assertIn("/gasto", HELP_TEXT)
         self.assertIn("/deszipar", HELP_TEXT)
+        self.assertIn("/catalogo", HELP_TEXT)
+        self.assertIn("/buscar", HELP_TEXT)
+        self.assertIn("/continuar", HELP_TEXT)
+        self.assertIn("/enviar", HELP_TEXT)
         self.assertIn("/limpar", HELP_TEXT)
 
     def test_start_and_limpar_remove_keyboard(self) -> None:
@@ -453,6 +457,10 @@ class TestCommands(unittest.TestCase):
             "fila",
             "curso",
             "deszipar",
+            "catalogo",
+            "buscar",
+            "continuar",
+            "enviar",
             "cinema",
             "rota",
             "livros",
@@ -659,6 +667,118 @@ class TestCommands(unittest.TestCase):
             self.assertIn("expirada", toast_e.lower())
             self.assertIn("expirada", edited_e.lower())
             self.assertEqual(len(sent), 1)
+
+    def test_buscar_local_only_and_local_button(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mount = root / "dados"
+            (mount / "midia" / "cursos" / "Python 2026").mkdir(parents=True)
+            store = StateStore(root / "state.db", clock=lambda: NOW_TS)
+            store.replace_telegram_topics(
+                [
+                    ("2453023315", "Acervo Dev", "10333", "Python 2026"),
+                    ("2453023315", "Acervo Dev", "10400", "Python Async"),
+                ]
+            )
+            h = CommandHandler(
+                _make_config(FIXTURES / "watchdog-ok.json"),
+                state=store,
+                data_mount=mount,
+                clock=lambda: NOW_TS,
+            )
+            txt, kb = h.handle_with_markup("/buscar python")
+            self.assertIn("Python 2026 [local]", txt)
+            self.assertIn("Python Async", txt)
+            self.assertIsNotNone(kb)
+            assert kb is not None
+            rows = kb["inline_keyboard"]
+            self.assertEqual(len(rows), 2)
+            # First match has both [⬇️ Baixar] and [📂 Local]
+            self.assertEqual(len(rows[0]), 2)
+            self.assertTrue(rows[0][0]["callback_data"].startswith("buscar:dl:"))
+            self.assertIn("cursos/Python%202026/", rows[0][1]["url"])
+            # Second match only has [⬇️ Baixar]
+            self.assertEqual(len(rows[1]), 1)
+
+    def test_continuar_progress_hoje_summary_and_mark_done(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            space = root / "space"
+            cursos_dir = space / "Cursos"
+            cursos_dir.mkdir(parents=True)
+            md = cursos_dir / "Docker 101.md"
+            md.write_text(
+                "# Docker 101\n\nProgresso: 1/3 aulas\n\n## Aulas\n"
+                "- [x] 01-intro.mp4\n"
+                "- [ ] 02-compose.mp4\n"
+                "- [ ] 03-swarm.mp4\n",
+                encoding="utf-8",
+            )
+            store = StateStore(root / "state.db", clock=lambda: NOW_TS)
+            h = CommandHandler(
+                _make_config(FIXTURES / "watchdog-ok.json", silverbullet_space_dir=space),
+                state=store,
+                data_mount=root / "dados",
+                sunday_dir=root / "no-sunday",
+                homebox_db_path=root / "no-homebox.db",
+                clock=lambda: NOW_TS,
+            )
+
+            # /hoje includes active course progress
+            hoje_txt, _ = h.cmd_hoje()
+            self.assertIn("Docker 101 (1/3 aulas)", hoje_txt)
+            self.assertIn("02-compose.mp4", hoje_txt)
+
+            # /continuar shows progress + [▶️ Abrir], [✅ Concluída], [📋 Checklist]
+            txt, kb = h.handle_with_markup("/continuar")
+            self.assertIn("Docker 101", txt)
+            self.assertIn("1/3 aulas", txt)
+            self.assertIn("02-compose.mp4", txt)
+            assert kb is not None
+            row = kb["inline_keyboard"][0]
+            done_btn = [b for b in row if b.get("callback_data", "").startswith("estudo:done:")][0]
+            aid = done_btn["callback_data"].split(":", 2)[2]
+
+            toast, updated_txt, _updated_kb = h.handle_estudo_done_callback(aid)
+            self.assertIn("2/3", toast)
+            self.assertIn("2/3 aulas", updated_txt)
+            self.assertIn("03-swarm.mp4", updated_txt)
+            self.assertIn("- [x] 02-compose.mp4", md.read_text(encoding="utf-8"))
+
+    def test_enviar_command_confirm_and_oversized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mount = root / "dados"
+            filmes = mount / "midia" / "filmes"
+            filmes.mkdir(parents=True)
+            (filmes / "MeuDoc.pdf").write_bytes(b"pdf-data")
+            store = StateStore(root / "state.db", clock=lambda: NOW_TS)
+            h = CommandHandler(
+                _make_config(FIXTURES / "watchdog-ok.json"),
+                state=store,
+                data_mount=mount,
+                clock=lambda: NOW_TS,
+            )
+            txt, kb = h.handle_with_markup("/enviar meudoc")
+            self.assertIn("MeuDoc.pdf", txt)
+            assert kb is not None
+            self.assertTrue(kb["inline_keyboard"][0][0]["callback_data"].startswith("enviar:ok:"))
+            self.assertTrue(kb["inline_keyboard"][0][1]["callback_data"].startswith("enviar:no:"))
+
+    def test_curso_auto_resolves_topic_name_from_catalog(self) -> None:
+        from bot import _handle_curso_command
+        from downloads import DownloadInbox
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db", clock=lambda: NOW_TS)
+            store.replace_telegram_topics([("2453023315", "Acervo", "10333", "Go Completo")])
+            inbox = DownloadInbox(state=store, data_mount=root / "dados", ismount=lambda _p: True)
+            reply, _kb = _handle_curso_command("/curso https://t.me/c/2453023315/10333", inbox, state=store)
+            self.assertIn("Go Completo", reply)
+            jobs = store.list_download_jobs(limit=5)
+            self.assertEqual(len(jobs), 1)
+            self.assertTrue(str(jobs[0]["dest"]).endswith("midia/cursos/Go Completo"))
 
 
 if __name__ == "__main__":

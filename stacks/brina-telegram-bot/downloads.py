@@ -42,10 +42,43 @@ ARCHIVE_LIST_TIMEOUT_SECONDS = 120
 TDL_DOWNLOAD_TIMEOUT_SECONDS = 3600
 TDL_TOPIC_EXPORT_TIMEOUT_SECONDS = 300
 TDL_TOPIC_DOWNLOAD_TIMEOUT_SECONDS = 6 * 3600
+TDL_CHAT_LS_TIMEOUT_SECONDS = 120
+TDL_UPLOAD_TIMEOUT_SECONDS = 3600
+FLOODWAIT_DEFAULT_SECONDS = 600
+CATALOG_REFRESH_COOLDOWN_SECONDS = 86400
+MAX_TDL_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+ALLOWED_UPLOAD_ROOTS: tuple[str, ...] = (
+    "midia/filmes",
+    "midia/series",
+    "midia/cursos",
+    "compartilhado/telegram",
+)
+COURSE_CHECKLIST_EXTS = frozenset(
+    {
+        ".mp4",
+        ".mkv",
+        ".webm",
+        ".avi",
+        ".mov",
+        ".m4v",
+        ".pdf",
+        ".epub",
+        ".zip",
+        ".7z",
+        ".rar",
+    }
+)
 TDL_ALLOWED_HOSTS = frozenset({"t.me", "www.t.me"})
 _TG_PRIVATE_PATH_RE = re.compile(r"^/c/([0-9]+)/([0-9]+)(?:/([0-9]+))?/?$")
 _TG_PRIVATE_TOPIC_PATH_RE = re.compile(r"^/c/([0-9]+)/([0-9]+)/?$")
 _TG_PUBLIC_PATH_RE = re.compile(r"^/([A-Za-z][A-Za-z0-9_]{3,31})/([0-9]+)/?$")
+_FLOODWAIT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"flood_?wait[_\s:(]+([0-9]{1,6})", re.IGNORECASE),
+    re.compile(r"flood\s*wait[^0-9]{0,24}([0-9]{1,6})\s*s", re.IGNORECASE),
+    re.compile(r"retry\s*after[^0-9]{0,12}([0-9]{1,6})", re.IGNORECASE),
+    re.compile(r"wait\s+of\s+([0-9]{1,6})\s+seconds?", re.IGNORECASE),
+)
+_CHECKLIST_ITEM_RE = re.compile(r"^\s*-\s*\[([ xX])\]\s+(.+?)\s*$")
 _TG_RESERVED_PATHS = frozenset(
     {
         "joinchat",
@@ -147,6 +180,42 @@ _SAFE_CONTENT_ID_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
 
 class DownloadError(RuntimeError):
     """Raised when a download fails validation or transfer."""
+
+
+class FloodWaitError(DownloadError):
+    """Raised when MTProto FloodWait cooldown is active or triggered."""
+
+    def __init__(self, wait_seconds: int, message: str = "") -> None:
+        self.wait_seconds = max(1, int(wait_seconds))
+        super().__init__(
+            message
+            or (
+                f"⏳ FloodWait do Telegram ativo por {self.wait_seconds}s. "
+                "Novos comandos tdl foram pausados para proteger a conta."
+            )
+        )
+
+
+class TopicConfirmationRequired(DownloadError):
+    """Raised when a t.me/c/<chat>/<topic> link resolves to multiple files."""
+
+    def __init__(
+        self,
+        *,
+        chat_id: str,
+        topic_id: str,
+        url: str,
+        dest: Path,
+        file_count: int,
+    ) -> None:
+        self.chat_id = chat_id
+        self.topic_id = topic_id
+        self.url = url
+        self.dest = dest
+        self.file_count = file_count
+        super().__init__(
+            f"Tópico {topic_id} contém {file_count} arquivos. Confirmação necessária antes de baixar."
+        )
 
 
 @dataclass(frozen=True)
@@ -428,6 +497,26 @@ def parse_telegram_private_link(raw_url: str) -> tuple[str, str] | None:
     return (match.group(1), match.group(2))
 
 
+def parse_telegram_chat_topic(raw_url: str) -> tuple[str, str] | None:
+    """Extract (chat_id, topic_id) from either /c/<chat>/<topic> or /c/<chat>/<topic>/<msg>."""
+    validated = validate_telegram_url(raw_url)
+    if validated is None:
+        return None
+    parts = urlsplit(validated)
+    match = _TG_PRIVATE_PATH_RE.fullmatch(parts.path)
+    if not match:
+        return None
+    return (match.group(1), match.group(2))
+
+
+def normalize_telegram_chat_id(raw_id: object) -> str:
+    """Normalize MTProto chat IDs to match t.me/c/<id>/... (strips leading -100)."""
+    text = str(raw_id).strip()
+    if text.startswith("-100"):
+        text = text[4:]
+    return text
+
+
 def parse_course_command(arg: str) -> tuple[str | None, str]:
     """Split `/curso <Nome>` argument into (course_name, remaining_text_with_links).
 
@@ -664,6 +753,126 @@ def is_tdl_session_error(message: str) -> bool:
 def is_tdl_invalid_message_error(message: str) -> bool:
     """Detect tdl errors caused by passing a forum topic ID to `tdl dl -u`."""
     return "invalid message" in message.lower()
+
+
+def parse_floodwait_seconds(message: str) -> int | None:
+    """Detect MTProto FloodWait in tdl output and return cooldown seconds (default 600s)."""
+    if not message:
+        return None
+    lower = message.lower()
+    if (
+        "floodwait" not in lower
+        and "flood_wait" not in lower
+        and "flood wait" not in lower
+        and "retry after" not in lower
+    ):
+        return None
+    for pat in _FLOODWAIT_PATTERNS:
+        m = pat.search(message)
+        if m:
+            try:
+                secs = int(m.group(1))
+            except ValueError:
+                continue
+            if secs > 0:
+                return min(secs, 86400)
+    return FLOODWAIT_DEFAULT_SECONDS
+
+
+def build_tdl_chat_ls_argv(
+    tdl_bin: Path,
+    *,
+    storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
+) -> list[str]:
+    """Build a shell=False argv for `tdl chat ls -o json`."""
+    return [
+        str(tdl_bin),
+        "--storage",
+        f"type=file,path={storage_path}",
+        "chat",
+        "ls",
+        "-o",
+        "json",
+    ]
+
+
+def build_tdl_up_argv(
+    tdl_bin: Path,
+    filepath: Path,
+    *,
+    storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
+) -> list[str]:
+    """Build a shell=False argv for `tdl up` to Saved Messages with conservative concurrency."""
+    return [
+        str(tdl_bin),
+        "--storage",
+        f"type=file,path={storage_path}",
+        "up",
+        "-p",
+        str(filepath),
+        "-t",
+        "2",
+        "-l",
+        "1",
+    ]
+
+
+def parse_tdl_chat_ls_json(raw_json: str) -> list[tuple[str, str, str, str]]:
+    """Parse `tdl chat ls -o json` output into (chat_id, chat_title, topic_id, topic_title) tuples."""
+    try:
+        data = json.loads(raw_json)
+    except (TypeError, ValueError) as exc:
+        raise DownloadError(f"JSON inválido de tdl chat ls: {exc}") from None
+
+    if isinstance(data, dict):
+        items = data.get("chats") if isinstance(data.get("chats"), list) else []
+    elif isinstance(data, list):
+        items = data
+    else:
+        raise DownloadError("Formato inesperado de tdl chat ls.")
+
+    rows: list[tuple[str, str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for chat in items:
+        if not isinstance(chat, dict):
+            continue
+        raw_cid = chat.get("id")
+        if raw_cid is None:
+            continue
+        chat_id = normalize_telegram_chat_id(raw_cid)
+        if not chat_id or not chat_id.isascii() or not chat_id.isdigit():
+            continue
+        chat_title = str(
+            chat.get("visible_name")
+            or chat.get("title")
+            or chat.get("name")
+            or chat.get("username")
+            or chat_id
+        ).strip()
+        topics = chat.get("topics")
+        if not isinstance(topics, list):
+            continue
+        for topic in topics:
+            if not isinstance(topic, dict):
+                continue
+            raw_tid = topic.get("id")
+            if raw_tid is None:
+                continue
+            topic_id = str(raw_tid).strip()
+            if not topic_id or not topic_id.isascii() or not topic_id.isdigit():
+                continue
+            topic_title = str(
+                topic.get("title")
+                or topic.get("name")
+                or topic.get("topic_title")
+                or f"topico-{topic_id}"
+            ).strip()
+            key = (chat_id, topic_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append((chat_id, chat_title, topic_id, topic_title))
+    return rows
 
 
 def _format_size(num_bytes: int) -> str:
@@ -1126,10 +1335,272 @@ def _raise_if_tdl_session_error(tail: str, storage_path: Path) -> None:
         )
 
 
+def _check_mtproto_cooldown(state: object | None) -> None:
+    if state is None:
+        return
+    remaining = int(state.mtproto_cooldown_remaining())
+    if remaining > 0:
+        raise FloodWaitError(
+            remaining,
+            f"⏳ Cooldown MTProto (FloodWait) ativo por mais {remaining}s. "
+            "Aguarde antes de rodar novos comandos tdl.",
+        )
+
+
+def _record_floodwait_if_detected(
+    tail: str,
+    state: object | None,
+    *,
+    now: float | None = None,
+) -> None:
+    wait_seconds = parse_floodwait_seconds(tail)
+    if wait_seconds is None:
+        return
+    if state is not None:
+        ts = time.time() if now is None else now
+        state.set_mtproto_cooldown_until(ts + wait_seconds)
+    raise FloodWaitError(
+        wait_seconds,
+        f"⏳ Telegram retornou FloodWait ({wait_seconds}s). "
+        "Fila tdl pausada automaticamente até o fim do cooldown.",
+    )
+
+
+def refresh_telegram_catalog(
+    state: object,
+    *,
+    tdl_bin: Path = DEFAULT_TDL_BIN,
+    storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
+    force: bool = False,
+    timeout: int = TDL_CHAT_LS_TIMEOUT_SECONDS,
+    cooldown_seconds: int = CATALOG_REFRESH_COOLDOWN_SECONDS,
+    clock: Callable[[], float] = time.time,
+) -> tuple[bool, str]:
+    """Run `tdl chat ls -o json` manually (24h cooldown unless force=True) and cache forum topics."""
+    remaining = int(state.mtproto_cooldown_remaining())
+    if remaining > 0:
+        return (
+            False,
+            f"⏳ Cooldown MTProto (FloodWait) ativo por mais {remaining}s. Catálogo não atualizado.",
+        )
+
+    now = clock()
+    if not force:
+        last_raw = state.get_meta("catalog_last_refresh_at")
+        if last_raw is not None:
+            try:
+                elapsed = now - float(last_raw)
+            except ValueError:
+                elapsed = cooldown_seconds
+            if 0 <= elapsed < cooldown_seconds:
+                wait_h = max(1, int((cooldown_seconds - elapsed + 3599) // 3600))
+                return (
+                    False,
+                    f"⏳ Catálogo atualizado recentemente (cooldown de 24h; faltam ~{wait_h}h).\n"
+                    "Use /catalogo atualizar force se precisar atualizar agora.",
+                )
+
+    if not tdl_bin.is_file():
+        return (False, f"Utilitário tdl não encontrado em {tdl_bin}.")
+    if not storage_path.exists():
+        return (
+            False,
+            "Sessão do tdl não configurada ainda.\n"
+            f"tdl --storage type=file,path={storage_path} login",
+        )
+
+    argv = build_tdl_chat_ls_argv(tdl_bin, storage_path=storage_path)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": "/tmp",
+        "XDG_CACHE_HOME": "/tmp/tdl-cache",
+        "LANG": "C.UTF-8",
+    }
+    try:
+        rc, stdout, stderr = _run_cancellable_subprocess(argv, env=env, timeout=timeout)
+    except DownloadError as exc:
+        return (False, str(exc))
+
+    if rc != 0:
+        tail = (stderr or stdout).strip()[-1000:]
+        try:
+            _record_floodwait_if_detected(tail, state, now=now)
+            _raise_if_tdl_session_error(tail, storage_path)
+        except DownloadError as exc:
+            return (False, str(exc))
+        return (False, f"❌ tdl chat ls falhou: {tail or f'código {rc}'}")
+
+    try:
+        rows = parse_tdl_chat_ls_json(stdout)
+    except DownloadError as exc:
+        return (False, f"❌ {exc}")
+
+    count = int(state.replace_telegram_topics(rows))
+    state.set_meta("catalog_last_refresh_at", f"{now:.3f}")
+    return (True, f"✅ Catálogo local atualizado: {count} tópico(s) indexado(s). Use /buscar <termo>.")
+
+
+def _canonical_upload_roots(data_mount: Path = DATA_MOUNT) -> list[Path]:
+    roots: list[Path] = []
+    for rel in ALLOWED_UPLOAD_ROOTS:
+        root = (data_mount / rel).resolve(strict=False)
+        roots.append(root)
+    return roots
+
+
+def validate_upload_path(
+    path: Path | str,
+    *,
+    data_mount: Path = DATA_MOUNT,
+    max_bytes: int = MAX_TDL_UPLOAD_BYTES,
+) -> Path:
+    """Strictly validate a file path for `tdl up` (canonical, no symlink, inside allowed roots, <= 2 GiB)."""
+    candidate = Path(path)
+    if candidate.is_symlink():
+        raise DownloadError("Arquivo rejeitado: symlinks não são permitidos.")
+    # Reject any symlink parent component between data_mount and candidate
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        raise DownloadError("Arquivo não encontrado.") from None
+
+    if not resolved.is_file():
+        raise DownloadError("O caminho selecionado não é um arquivo regular.")
+
+    roots = _canonical_upload_roots(data_mount)
+    if not any(resolved.is_relative_to(r) for r in roots):
+        raise DownloadError("Arquivo fora das pastas permitidas para envio.")
+
+    # Ensure raw candidate path matches canonical path inside allowed roots (no hidden symlink hop)
+    try:
+        raw_abs = Path(os.path.abspath(str(candidate)))
+        cur = raw_abs
+        mount_abs = Path(os.path.abspath(str(data_mount)))
+        while cur != mount_abs and cur != cur.parent:
+            if cur.is_symlink():
+                raise DownloadError("Caminho rejeitado: diretório symlink não permitido.")
+            cur = cur.parent
+    except OSError:
+        raise DownloadError("Falha ao validar caminho do arquivo.") from None
+
+    try:
+        size = resolved.stat().st_size
+    except OSError:
+        raise DownloadError("Falha ao ler tamanho do arquivo.") from None
+    if size <= 0:
+        raise DownloadError("Arquivo vazio não pode ser enviado.")
+    if size > max_bytes:
+        raise DownloadError(
+            f"Arquivo excede o limite de {_format_size(max_bytes)} ({_format_size(size)})."
+        )
+    return resolved
+
+
+def search_local_upload_files(
+    term: str,
+    *,
+    data_mount: Path = DATA_MOUNT,
+    max_results: int = 5,
+    max_bytes: int = MAX_TDL_UPLOAD_BYTES,
+) -> list[dict[str, object]]:
+    """Search allowed local media roots for files matching term (no symlink traversal)."""
+    cleaned = term.strip()
+    if not cleaned or ".." in cleaned or "\x00" in cleaned:
+        return []
+    needle = cleaned.lower()
+    matches: list[dict[str, object]] = []
+    roots = _canonical_upload_roots(data_mount)
+
+    for rel in ALLOWED_UPLOAD_ROOTS:
+        root_dir = data_mount / rel
+        if not root_dir.is_dir() or root_dir.is_symlink():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+            dp = Path(dirpath)
+            # Prune hidden and symlink directories
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and not (dp / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                if needle not in fname.lower():
+                    continue
+                fpath = dp / fname
+                if fpath.is_symlink():
+                    continue
+                try:
+                    resolved = fpath.resolve(strict=True)
+                    if not any(resolved.is_relative_to(r) for r in roots):
+                        continue
+                    st = resolved.stat()
+                    if not os.path.isfile(resolved):
+                        continue
+                    matches.append(
+                        {
+                            "path": resolved,
+                            "name": fname,
+                            "size": int(st.st_size),
+                            "oversized": int(st.st_size) > max_bytes,
+                        }
+                    )
+                except OSError:
+                    continue
+                if len(matches) >= max_results:
+                    return matches
+    return matches
+
+
+def upload_telegram_via_tdl(
+    filepath: Path,
+    *,
+    data_mount: Path = DATA_MOUNT,
+    state: object | None = None,
+    tdl_bin: Path = DEFAULT_TDL_BIN,
+    storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
+    timeout: int = TDL_UPLOAD_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+    on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
+    clock: Callable[[], float] = time.time,
+) -> Path:
+    """Upload a validated local file (<= 2 GiB) to Saved Messages via `tdl up`."""
+    _check_mtproto_cooldown(state)
+    validated = validate_upload_path(filepath, data_mount=data_mount)
+    if not tdl_bin.is_file():
+        raise DownloadError(f"Utilitário tdl não encontrado em {tdl_bin}.")
+    if not storage_path.exists():
+        raise DownloadError(
+            "Sessão do tdl não configurada ainda.\n"
+            f"tdl --storage type=file,path={storage_path} login"
+        )
+    argv = build_tdl_up_argv(tdl_bin, validated, storage_path=storage_path)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": "/tmp",
+        "XDG_CACHE_HOME": "/tmp/tdl-cache",
+        "LANG": "C.UTF-8",
+    }
+    rc, stdout, stderr = _run_cancellable_subprocess(
+        argv,
+        env=env,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_proc=on_proc,
+    )
+    if rc != 0:
+        tail = (stderr or stdout).strip()[-1000:]
+        _record_floodwait_if_detected(tail, state, now=clock())
+        _raise_if_tdl_session_error(tail, storage_path)
+        raise DownloadError(tail or f"tdl up saiu com código {rc}")
+    return validated
+
+
 def download_telegram_via_tdl(
     url: str,
     dest: Path,
     *,
+    state: object | None = None,
+    confirm_topic: bool = False,
     tdl_bin: Path = DEFAULT_TDL_BIN,
     storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
     timeout: int = TDL_DOWNLOAD_TIMEOUT_SECONDS,
@@ -1137,8 +1608,10 @@ def download_telegram_via_tdl(
     topic_timeout: int = TDL_TOPIC_DOWNLOAD_TIMEOUT_SECONDS,
     cancel_event: threading.Event | None = None,
     on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
+    clock: Callable[[], float] = time.time,
 ) -> list[Path]:
     """Download a Telegram message/media or forum topic via tdl (shell=False)."""
+    _check_mtproto_cooldown(state)
     if not tdl_bin.is_file():
         raise DownloadError(f"Utilitário tdl não encontrado em {tdl_bin}.")
     if not storage_path.exists():
@@ -1165,6 +1638,7 @@ def download_telegram_via_tdl(
     )
     if rc != 0:
         tail = (stderr or stdout).strip()[-1000:]
+        _record_floodwait_if_detected(tail, state, now=clock())
         _raise_if_tdl_session_error(tail, storage_path)
         topic_pair = parse_telegram_private_link(url)
         if is_tdl_invalid_message_error(tail) and topic_pair is not None:
@@ -1194,6 +1668,7 @@ def download_telegram_via_tdl(
                 )
                 if exp_rc != 0:
                     exp_tail = (exp_err or exp_out).strip()[-1000:]
+                    _record_floodwait_if_detected(exp_tail, state, now=clock())
                     _raise_if_tdl_session_error(exp_tail, storage_path)
                     raise DownloadError(exp_tail or f"tdl chat export saiu com código {exp_rc}")
                 try:
@@ -1204,6 +1679,14 @@ def download_telegram_via_tdl(
                 if not isinstance(messages, list) or len(messages) == 0:
                     raise DownloadError(
                         f"Nenhum arquivo baixável encontrado na mensagem/tópico {msg_id}."
+                    )
+                if len(messages) > 1 and not confirm_topic:
+                    raise TopicConfirmationRequired(
+                        chat_id=chat_id,
+                        topic_id=msg_id,
+                        url=url,
+                        dest=dest,
+                        file_count=len(messages),
                     )
                 file_argv = build_tdl_file_argv(
                     tdl_bin,
@@ -1220,6 +1703,7 @@ def download_telegram_via_tdl(
                 )
                 if dl_rc != 0:
                     dl_tail = (dl_err or dl_out).strip()[-1000:]
+                    _record_floodwait_if_detected(dl_tail, state, now=clock())
                     _raise_if_tdl_session_error(dl_tail, storage_path)
                     raise DownloadError(dl_tail or f"tdl saiu com código {dl_rc}")
             finally:
@@ -1249,6 +1733,127 @@ def find_course_archives(course_dir: Path) -> list[Path]:
         elif entry.suffix.lower() in ARCHIVE_SINGLE_EXTS:
             found.append(entry)
     return found
+
+
+def find_missing_split_parts(course_dir: Path) -> list[str]:
+    """Return warning strings for split archives (.zip.001 / .7z.001) missing part .002."""
+    warnings: list[str] = []
+    for arch in find_course_archives(course_dir):
+        lower = arch.name.lower()
+        for ext in ARCHIVE_SPLIT_EXTS:
+            if lower.endswith(ext):
+                part2 = course_dir / (arch.name[:-3] + "002")
+                if not part2.is_file():
+                    warnings.append(f"{arch.name} (falta {part2.name})")
+    return warnings
+
+
+def generate_course_checklist(
+    space_dir: Path,
+    course_name: str,
+    *,
+    data_mount: Path = DATA_MOUNT,
+) -> tuple[Path, int, int]:
+    """Create/update <space_dir>/Cursos/<safe_name>.md preserving existing [x] checkboxes."""
+    safe_name = sanitize_course_name(course_name, fallback="")
+    if not safe_name:
+        raise DownloadError("Nome de curso inválido para checklist.")
+
+    course_dir = resolve_course_destination(safe_name, data_mount=data_mount)
+    if not course_dir.is_dir():
+        raise DownloadError(f"Pasta de curso não encontrada: {course_dir}")
+
+    lessons: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(course_dir, followlinks=False):
+        dp = Path(dirpath)
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and not (dp / d).is_symlink()
+        )
+        for fname in sorted(filenames, key=lambda n: n.lower()):
+            if fname.startswith("."):
+                continue
+            fpath = dp / fname
+            lower_fname = fname.lower()
+            is_split_archive = any(lower_fname.endswith(ext) for ext in ARCHIVE_SPLIT_EXTS)
+            if fpath.is_symlink() or (
+                not is_split_archive and fpath.suffix.lower() not in COURSE_CHECKLIST_EXTS
+            ):
+                continue
+            try:
+                rel = fpath.relative_to(course_dir).as_posix()
+            except ValueError:
+                continue
+            lessons.append(rel)
+    lessons.sort(key=lambda s: s.lower())
+
+    space_resolved = space_dir.resolve()
+    cursos_dir = space_dir / "Cursos"
+    if cursos_dir.is_symlink():
+        raise DownloadError("Diretório Cursos inválido (symlink não permitido).")
+    cursos_dir.mkdir(parents=True, exist_ok=True)
+    cursos_resolved = cursos_dir.resolve()
+    if cursos_resolved.parent != space_resolved:
+        raise DownloadError("Diretório Cursos fora de SILVERBULLET_SPACE_DIR.")
+
+    target = cursos_dir / f"{safe_name}.md"
+    if target.is_symlink():
+        raise DownloadError("Arquivo de checklist inválido (symlink não permitido).")
+    target_resolved = target.resolve(strict=False)
+    if target_resolved.parent != cursos_resolved or not target_resolved.is_relative_to(space_resolved):
+        raise DownloadError("Caminho de checklist fora de SILVERBULLET_SPACE_DIR.")
+
+    completed: set[str] = set()
+    if target.is_file():
+        try:
+            existing_text = target.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise DownloadError(f"Falha ao ler checklist existente: {exc}") from None
+        for line in existing_text.splitlines():
+            m = _CHECKLIST_ITEM_RE.match(line)
+            if m and m.group(1).lower() == "x":
+                completed.add(m.group(2).strip())
+
+    cp_url = build_copyparty_url(course_dir, data_mount=data_mount)
+    done_count = sum(1 for item in lessons if item in completed)
+    lines = [
+        f"# {safe_name}",
+        "",
+        f"Progresso: {done_count}/{len(lessons)} aulas",
+    ]
+    if cp_url:
+        lines.append(f"Pasta: {cp_url.rstrip('/')}/")
+    lines.append("")
+    lines.append("## Aulas")
+    if lessons:
+        for item in lessons:
+            mark = "x" if item in completed else " "
+            lines.append(f"- [{mark}] {item}")
+    else:
+        lines.append("_Nenhum arquivo de aula encontrado ainda._")
+    lines.append("")
+    content = "\n".join(lines)
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(cursos_dir),
+            prefix=f".{safe_name}-",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp_path.replace(target)
+    except OSError as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise DownloadError(f"Falha ao gravar checklist: {exc}") from None
+
+    return (target, done_count, len(lessons))
 
 
 def validate_archive_entry_path(entry_path: str) -> bool:
@@ -1492,6 +2097,7 @@ class DownloadInbox:
         notify: Callable[[str, dict | None], int | None] | None = None,
         edit_message: Callable[[int, str, dict | None], None] | None = None,
         send_video: Callable[[Path, str], None] | None = None,
+        silverbullet_space_dir: Path | None = None,
         yt_proxy: str = "",
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -1508,6 +2114,7 @@ class DownloadInbox:
         self._notify = notify
         self._edit_message = edit_message
         self._send_video = send_video
+        self._silverbullet_space_dir = silverbullet_space_dir
         self._yt_proxy = yt_proxy.strip()
         self._clock = clock
 
@@ -1720,6 +2327,115 @@ class DownloadInbox:
             self.cancel_markup(job_id),
         )
 
+    def enqueue_upload(self, filepath: Path | str) -> tuple[str, dict | None]:
+        """Validate a local file (<= 2 GiB, no symlink) and enqueue `tdl up`."""
+        if not self._ismount(str(self._data_mount)):
+            return (f"🔴 {self._data_mount} não está montado! Upload não iniciado.", None)
+        if self._state is None:
+            return ("⚠️ Fila de downloads não inicializada.", None)
+        cooldown = int(self._state.mtproto_cooldown_remaining())
+        if cooldown > 0:
+            return (f"⏳ Cooldown MTProto (FloodWait) ativo por mais {cooldown}s.", None)
+        try:
+            validated = validate_upload_path(filepath, data_mount=self._data_mount)
+        except DownloadError as exc:
+            return (f"❌ {exc}", None)
+
+        job_id = self._state.enqueue_download_job(
+            "tdl_upload",
+            str(validated),
+            str(validated.parent),
+            max_queued=self._max_queued,
+        )
+        if job_id is None:
+            return (f"⚠️ Fila cheia (máximo {self._max_queued} tarefas). Use /fila para gerenciar.", None)
+
+        self._wakeup.set()
+        size_txt = _format_size(validated.stat().st_size)
+        return (
+            f"📤 Upload na fila (#{job_id}): {validated.name} ({size_txt})\n"
+            "Destino: Mensagens Salvas (via tdl up -t 2 -l 1). Use /fila para acompanhar.",
+            self.cancel_markup(job_id),
+        )
+
+    def handle_topic_confirm_callback(self, action: str, raw_id: str) -> tuple[str, str, dict | None]:
+        """Handle tgtopic:ok:<id> or tgtopic:no:<id> confirmation for multi-file forum topics."""
+        if action not in ("ok", "no") or not raw_id.isascii() or not raw_id.isdigit():
+            return ("Ação inválida.", "Ação de confirmação inválida.", None)
+        if self._state is None:
+            return ("Estado indisponível.", "Erro: estado SQLite indisponível.", None)
+        new_status = "confirmed" if action == "ok" else "cancelled"
+        status, payload = self._state.consume_pending_action(int(raw_id), "tg_topic", new_status=new_status)
+        if status == "expired":
+            return ("Confirmação expirada.", "⌛ Confirmação de tópico expirada (limite de 10 min).", None)
+        if status != "ok" or payload is None:
+            return ("Já processada.", "ℹ️ Esta confirmação de tópico já foi processada.", None)
+
+        url = str(payload.get("url", ""))
+        dest = str(payload.get("dest", ""))
+        count = int(payload.get("count", 0))
+        if action == "no":
+            return ("Cancelado.", f"❌ Download do tópico cancelado ({count} arquivos).", None)
+
+        job_id = self._state.enqueue_download_job(
+            "telegram_topic",
+            url,
+            dest,
+            max_queued=self._max_queued,
+        )
+        if job_id is None:
+            return ("Fila cheia.", f"⚠️ Fila cheia (máximo {self._max_queued} tarefas).", None)
+        self._wakeup.set()
+        return (
+            "Download na fila!",
+            f"📥 Download do tópico confirmado (#{job_id}, {count} arquivos) → {dest}\nUse /fila para acompanhar.",
+            self.cancel_markup(job_id),
+        )
+
+    def _course_name_for_dest(self, dest: Path) -> str | None:
+        cursos_base = (self._data_mount / CURSOS_SUBDIR).resolve(strict=False)
+        dest_res = dest.resolve(strict=False)
+        if dest_res.parent == cursos_base:
+            return dest_res.name
+        if dest_res.name == "extraido" and dest_res.parent.parent == cursos_base:
+            return dest_res.parent.name
+        return None
+
+    def _build_course_completion_markup(self, dest: Path) -> tuple[dict | None, str]:
+        course_name = self._course_name_for_dest(dest)
+        if not course_name or self._state is None:
+            return (None, "")
+        course_dir = resolve_course_destination(course_name, data_mount=self._data_mount)
+        row: list[dict[str, str]] = []
+        note_lines: list[str] = []
+
+        archives = find_course_archives(course_dir)
+        if archives:
+            missing_parts = find_missing_split_parts(course_dir)
+            if missing_parts:
+                note_lines.append("⚠️ Partes ausentes detectadas: " + ", ".join(missing_parts))
+            unzip_aid = self._state.create_pending_action(
+                "curso_unzip",
+                {"course_name": course_name},
+                ttl_seconds=86400,
+            )
+            row.append({"text": "📦 Deszipar", "callback_data": f"curso:unzip:{unzip_aid}"})
+
+        cp_url = build_copyparty_url(course_dir, data_mount=self._data_mount)
+        if cp_url:
+            row.append({"text": "📂 Abrir pasta", "url": f"{cp_url.rstrip('/')}/"})
+
+        chk_aid = self._state.create_pending_action(
+            "curso_checklist",
+            {"course_name": course_name},
+            ttl_seconds=86400,
+        )
+        row.append({"text": "📚 Checklist", "callback_data": f"curso:checklist:{chk_aid}"})
+
+        markup = {"inline_keyboard": [row]} if row else None
+        note = ("\n" + "\n".join(note_lines)) if note_lines else ""
+        return (markup, note)
+
     def _worker_loop(self) -> None:
         while not self._stop.is_set():
             job = self._state.claim_next_download_job() if self._state is not None else None
@@ -1742,16 +2458,17 @@ class DownloadInbox:
             self._active_cancel = cancel_event
             self._active_proc = None
 
-        def _report(text: str, *, active: bool) -> None:
+        def _report(text: str, *, active: bool, reply_markup: dict | None = None) -> None:
+            kb = self.cancel_markup(job_id) if active else reply_markup
             if msg_id is not None and self._edit_message is not None:
                 try:
-                    self._edit_message(msg_id, text, self.cancel_markup(job_id) if active else None)
+                    self._edit_message(msg_id, text, kb)
                     return
                 except Exception:
                     pass
             if not active and self._notify is not None:
                 try:
-                    self._notify(text, None)
+                    self._notify(text, kb)
                 except Exception:
                     pass
 
@@ -1878,10 +2595,12 @@ class DownloadInbox:
                     + f"\nSalvo em {dest}",
                     active=False,
                 )
-            elif kind == "telegram":
+            elif kind in ("telegram", "telegram_topic"):
                 files = download_telegram_via_tdl(
                     target,
                     dest,
+                    state=self._state,
+                    confirm_topic=(kind == "telegram_topic"),
                     tdl_bin=self._tdl_bin,
                     storage_path=self._tdl_storage_path,
                     cancel_event=cancel_event,
@@ -1889,12 +2608,14 @@ class DownloadInbox:
                 )
                 cp_dir = build_copyparty_url(dest, data_mount=self._data_mount)
                 cp_dir_display = f"{cp_dir.rstrip('/')}/" if cp_dir else None
+                course_kb, split_note = self._build_course_completion_markup(dest)
                 if not files:
                     self._state.update_download_job(job_id, status="done", result="concluído (sem novos arquivos)")
                     cp_line = f"\nPasta (Tailscale): {cp_dir_display}" if cp_dir_display else ""
                     _report(
-                        f"✅ #{job_id} Telegram (tdl) concluído em {dest} (nenhum arquivo novo ou já existente).{cp_line}",
+                        f"✅ #{job_id} Telegram (tdl) concluído em {dest} (nenhum arquivo novo ou já existente).{cp_line}{split_note}",
                         active=False,
+                        reply_markup=course_kb,
                     )
                     return
                 summary_lines = []
@@ -1913,7 +2634,25 @@ class DownloadInbox:
                     + "\n".join(summary_lines)
                     + extra
                     + f"\nSalvo em {dest}"
-                    + cp_line,
+                    + cp_line
+                    + split_note,
+                    active=False,
+                    reply_markup=course_kb,
+                )
+            elif kind == "tdl_upload":
+                uploaded = upload_telegram_via_tdl(
+                    Path(target),
+                    data_mount=self._data_mount,
+                    state=self._state,
+                    tdl_bin=self._tdl_bin,
+                    storage_path=self._tdl_storage_path,
+                    cancel_event=cancel_event,
+                    on_proc=self._set_active_proc,
+                )
+                size_txt = _format_size(uploaded.stat().st_size)
+                self._state.update_download_job(job_id, status="done", result=f"enviado: {uploaded.name[:80]}")
+                _report(
+                    f"✅ #{job_id} Upload concluído para Mensagens Salvas!\n• {uploaded.name} ({size_txt})",
                     active=False,
                 )
             elif kind == "unzip":
@@ -1929,6 +2668,7 @@ class DownloadInbox:
                 cp_url = build_copyparty_url(extract_dest, data_mount=self._data_mount)
                 cp_display = f"{cp_url.rstrip('/')}/" if cp_url else None
                 cp_line = f"\nAcesso (Tailscale): {cp_display}" if cp_display else ""
+                course_kb, split_note = self._build_course_completion_markup(extract_dest)
                 self._state.update_download_job(
                     job_id,
                     status="done",
@@ -1939,11 +2679,54 @@ class DownloadInbox:
                     f"• Arquivos compactados processados: {archive_count}\n"
                     f"• Arquivos em extraido/: {file_count}\n"
                     f"• Originais preservados em {extract_dest.parent}\n"
-                    f"Pasta: {extract_dest}{cp_line}",
+                    f"Pasta: {extract_dest}{cp_line}{split_note}",
                     active=False,
+                    reply_markup=course_kb,
                 )
             else:
                 raise DownloadError(f"Tipo de download desconhecido: {kind}")
+        except TopicConfirmationRequired as exc:
+            action_id = self._state.create_pending_action(
+                "tg_topic",
+                {
+                    "url": exc.url,
+                    "dest": str(exc.dest),
+                    "chat_id": exc.chat_id,
+                    "topic_id": exc.topic_id,
+                    "count": exc.file_count,
+                },
+                ttl_seconds=600,
+            )
+            self._state.update_download_job(
+                job_id,
+                status="cancelled",
+                result=f"aguardando confirmação ({exc.file_count} arquivos)",
+            )
+            confirm_kb = {
+                "inline_keyboard": [
+                    [
+                        {
+                            "text": f"✅ Baixar {exc.file_count} arquivos",
+                            "callback_data": f"tgtopic:ok:{action_id}",
+                        },
+                        {
+                            "text": "❌ Cancelar",
+                            "callback_data": f"tgtopic:no:{action_id}",
+                        },
+                    ]
+                ]
+            }
+            _report(
+                f"⚠️ #{job_id} O link t.me/c/{exc.chat_id}/{exc.topic_id} é um tópico com {exc.file_count} arquivos.\n"
+                f"Destino: {exc.dest}\n"
+                "Deseja baixar o tópico inteiro? (Expira em 10 min)",
+                active=False,
+                reply_markup=confirm_kb,
+            )
+        except FloodWaitError as exc:
+            logging.warning("Download #%s (%s) paused by FloodWait (%ss)", job_id, kind, exc.wait_seconds)
+            self._state.update_download_job(job_id, status="failed", result=f"FloodWait {exc.wait_seconds}s")
+            _report(f"⏳ #{job_id} ({kind}) pausado:\n{exc}", active=False)
         except DownloadError as exc:
             if cancel_event.is_set() or "cancelado" in str(exc).lower():
                 self._state.update_download_job(job_id, status="cancelled", result="cancelado pelo usuário")

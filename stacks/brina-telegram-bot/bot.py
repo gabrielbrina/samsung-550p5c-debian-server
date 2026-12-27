@@ -8,11 +8,21 @@ import signal
 import sys
 import time
 
-from commands import BOT_COMMANDS, CommandHandler, resolve_sunday_edition_file
+from commands import BOT_COMMANDS, CommandHandler, SILVERBULLET_URL, resolve_sunday_edition_file
 from config import Config, ConfigError
-from downloads import DownloadInbox, build_copyparty_url, extract_telegram_urls, parse_course_command
+from downloads import (
+    DownloadError,
+    DownloadInbox,
+    build_copyparty_url,
+    extract_telegram_urls,
+    generate_course_checklist,
+    parse_course_command,
+    parse_telegram_chat_topic,
+    sanitize_course_name,
+)
 from opencode_go import OpenCodeGoClient
 from state import StateStore
+from urllib.parse import quote
 from telegram_api import (
     TelegramAPIError,
     TelegramClient,
@@ -29,7 +39,12 @@ def _handle_signal(signum: int, _frame: object) -> None:
     logging.info("Received signal %s; shutting down gracefully.", signum)
 
 
-def _handle_curso_command(text: str, inbox: DownloadInbox) -> tuple[str, dict | None]:
+def _handle_curso_command(
+    text: str,
+    inbox: DownloadInbox,
+    *,
+    state: StateStore | None = None,
+) -> tuple[str, dict | None]:
     parts = text.strip().split(maxsplit=1)
     arg = parts[1].strip() if len(parts) > 1 else ""
     if not arg:
@@ -37,6 +52,7 @@ def _handle_curso_command(text: str, inbox: DownloadInbox) -> tuple[str, dict | 
         active_line = f"\nPasta ativa atual: {active}" if active else ""
         return (
             "Uso: /curso <Nome da Pasta> + lista de links t.me/c/...\n"
+            "Ou envie /curso <link> para resolver o nome pelo catálogo local.\n"
             "Ou envie /curso <Nome> agora e cole os links na próxima mensagem.\n"
             "Para limpar a pasta ativa: /curso sair"
             f"{active_line}",
@@ -47,8 +63,16 @@ def _handle_curso_command(text: str, inbox: DownloadInbox) -> tuple[str, dict | 
         return ("Pasta de curso ativa limpa. Próximos links t.me vão para 'geral'.", None)
 
     course_name, links_text = parse_course_command(arg)
-    if links_text and extract_telegram_urls(links_text):
-        effective = course_name or inbox.get_active_course() or "geral"
+    tg_urls = extract_telegram_urls(links_text) if links_text else []
+    if tg_urls:
+        effective = course_name
+        if not effective and state is not None:
+            pair = parse_telegram_chat_topic(tg_urls[0])
+            if pair is not None:
+                found = state.lookup_telegram_topic(pair[0], pair[1])
+                if found is not None:
+                    effective = sanitize_course_name(found["topic_title"], fallback="geral")
+        effective = effective or inbox.get_active_course() or "geral"
         enqueued = inbox.enqueue_from_text(links_text, course_name=effective)
         if enqueued is not None:
             return enqueued
@@ -81,6 +105,8 @@ def _handle_callback(
     handler: CommandHandler,
     inbox: DownloadInbox,
     telegram: TelegramClient,
+    state: StateStore | None = None,
+    config: Config | None = None,
 ) -> None:
     if cb_data.startswith("panel:"):
         view = cb_data.split(":", 1)[1]
@@ -132,6 +158,113 @@ def _handle_callback(
         telegram.answer_callback_query(callback_query_id, "Ação inválida.")
         return
 
+    if cb_data.startswith("tgtopic:"):
+        parts = cb_data.split(":", 2)
+        if len(parts) == 3 and parts[1] in ("ok", "no"):
+            toast, edited, markup = inbox.handle_topic_confirm_callback(parts[1], parts[2])
+            telegram.answer_callback_query(callback_query_id, toast)
+            telegram.edit_message_text(chat_id, message_id, edited, reply_markup=markup)
+            return
+        telegram.answer_callback_query(callback_query_id, "Ação inválida.")
+        return
+
+    if cb_data.startswith("buscar:dl:") and state is not None:
+        raw_id = cb_data.split(":", 2)[2]
+        if not raw_id.isascii() or not raw_id.isdigit():
+            telegram.answer_callback_query(callback_query_id, "ID inválido.")
+            return
+        status, payload = state.consume_pending_action(int(raw_id), "buscar_dl", new_status="confirmed")
+        if status != "ok" or payload is None:
+            telegram.answer_callback_query(callback_query_id, "Link expirado ou já usado.")
+            return
+        url = str(payload.get("url", ""))
+        course_name = str(payload.get("course_name", "geral"))
+        enqueued = inbox.enqueue_from_text(url, course_name=course_name)
+        if enqueued is None:
+            telegram.answer_callback_query(callback_query_id, "Link inválido.")
+            return
+        reply, markup = enqueued
+        telegram.answer_callback_query(callback_query_id, "Download enfileirado!")
+        sent_id = telegram.send_message(chat_id, reply, reply_markup=markup)
+        if sent_id is not None and markup is not None:
+            active = [
+                j for j in state.list_download_jobs(limit=1)
+                if j.get("message_id") is None and j.get("status") in ("queued", "running")
+            ]
+            if len(active) == 1:
+                state.set_download_job_message_id(int(active[0]["id"]), sent_id)
+        return
+
+    if cb_data.startswith("curso:unzip:") and state is not None:
+        raw_id = cb_data.split(":", 2)[2]
+        if not raw_id.isascii() or not raw_id.isdigit():
+            telegram.answer_callback_query(callback_query_id, "ID inválido.")
+            return
+        status, payload = state.consume_pending_action(int(raw_id), "curso_unzip", new_status="confirmed")
+        if status != "ok" or payload is None:
+            telegram.answer_callback_query(callback_query_id, "Ação expirada ou já executada.")
+            return
+        reply, markup = inbox.enqueue_unzip(str(payload.get("course_name", "")))
+        telegram.answer_callback_query(callback_query_id, "Extração solicitada.")
+        telegram.send_message(chat_id, reply, reply_markup=markup)
+        return
+
+    if cb_data.startswith("curso:checklist:") and state is not None and config is not None:
+        raw_id = cb_data.split(":", 2)[2]
+        if not raw_id.isascii() or not raw_id.isdigit():
+            telegram.answer_callback_query(callback_query_id, "ID inválido.")
+            return
+        status, payload = state.consume_pending_action(int(raw_id), "curso_checklist", new_status="confirmed")
+        if status != "ok" or payload is None:
+            telegram.answer_callback_query(callback_query_id, "Ação expirada ou já executada.")
+            return
+        cname = str(payload.get("course_name", ""))
+        try:
+            target, done_c, total_c = generate_course_checklist(config.silverbullet_space_dir, cname)
+        except DownloadError as exc:
+            telegram.answer_callback_query(callback_query_id, "Falha ao gerar checklist.")
+            telegram.send_message(chat_id, f"❌ {exc}")
+            return
+        sb_url = f"{SILVERBULLET_URL}/Cursos/{quote(target.stem, safe='')}"
+        telegram.answer_callback_query(callback_query_id, "Checklist atualizado!")
+        telegram.send_message(
+            chat_id,
+            f"📚 Checklist salvo: Cursos/{target.name} ({done_c}/{total_c} aulas)\n{sb_url}",
+        )
+        return
+
+    if cb_data.startswith("estudo:done:"):
+        raw_id = cb_data.split(":", 2)[2]
+        toast, edited, markup = handler.handle_estudo_done_callback(raw_id)
+        telegram.answer_callback_query(callback_query_id, toast)
+        telegram.edit_message_text(chat_id, message_id, edited, reply_markup=markup)
+        return
+
+    if cb_data.startswith("enviar:") and state is not None:
+        parts = cb_data.split(":", 2)
+        if len(parts) == 3 and parts[1] in ("ok", "no") and parts[2].isascii() and parts[2].isdigit():
+            new_status = "confirmed" if parts[1] == "ok" else "cancelled"
+            status, payload = state.consume_pending_action(int(parts[2]), "enviar_up", new_status=new_status)
+            if status == "expired":
+                telegram.answer_callback_query(callback_query_id, "Expirado.")
+                telegram.edit_message_text(chat_id, message_id, "⌛ Confirmação de envio expirada.")
+                return
+            if status != "ok" or payload is None:
+                telegram.answer_callback_query(callback_query_id, "Já processado.")
+                telegram.edit_message_text(chat_id, message_id, "ℹ️ Este envio já foi processado.")
+                return
+            name = str(payload.get("name", ""))
+            if parts[1] == "no":
+                telegram.answer_callback_query(callback_query_id, "Envio cancelado.")
+                telegram.edit_message_text(chat_id, message_id, f"❌ Envio cancelado: {name}")
+                return
+            reply, markup = inbox.enqueue_upload(str(payload.get("path", "")))
+            telegram.answer_callback_query(callback_query_id, "Upload na fila!")
+            telegram.edit_message_text(chat_id, message_id, reply, reply_markup=markup)
+            return
+        telegram.answer_callback_query(callback_query_id, "Ação inválida.")
+        return
+
     telegram.answer_callback_query(callback_query_id, "Ação não reconhecida.")
 
 
@@ -158,6 +291,7 @@ def run_bot(config: Config) -> int:
             config.allowed_chat_id, msg_id, text, reply_markup=markup
         ),
         send_video=lambda path, caption: telegram.send_video(config.allowed_chat_id, path, caption),
+        silverbullet_space_dir=config.silverbullet_space_dir,
         yt_proxy=config.yt_proxy,
     )
     inbox.start()
@@ -208,6 +342,8 @@ def run_bot(config: Config) -> int:
                             handler=handler,
                             inbox=inbox,
                             telegram=telegram,
+                            state=state,
+                            config=config,
                         )
                     except TelegramAPIError as exc:
                         logging.warning("Failed to handle callback: %s", exc)
@@ -225,7 +361,7 @@ def run_bot(config: Config) -> int:
                         first_tok = msg.text.strip().split(maxsplit=1)[0].split("@", 1)[0].lower()
                         if first_tok in ("/curso", "/deszipar"):
                             reply, markup = (
-                                _handle_curso_command(msg.text, inbox)
+                                _handle_curso_command(msg.text, inbox, state=state)
                                 if first_tok == "/curso"
                                 else _handle_deszipar_command(msg.text, inbox)
                             )
