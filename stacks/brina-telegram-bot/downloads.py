@@ -1,4 +1,4 @@
-"""Gofile, Google Drive, and X/Twitter downloader inbox (stdlib + gdown + yt-dlp)."""
+"""Gofile, Google Drive, X/Twitter, and YouTube downloader inbox (stdlib + gdown + yt-dlp)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 DATA_MOUNT = Path("/srv/dados")
@@ -22,11 +22,12 @@ COPYPARTY_ROOT_MAP: tuple[tuple[str, str], ...] = (
     ("midia/filmes", "filmes"),
     ("midia/series", "series"),
     ("compartilhado/telegram/x", "telegram/x"),
+    ("compartilhado/telegram/yt", "telegram/yt"),
 )
 DEFAULT_GDOWN_BIN = Path("/opt/samsung-homelab-bot/.venv/bin/gdown")
 DEFAULT_YTDLP_BIN = Path("/usr/local/bin/yt-dlp")
 X_DOWNLOAD_SUBDIR = "compartilhado/telegram/x"
-X_VIDEO_FORMAT = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+X_VIDEO_FORMAT = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo[ext=mp4]/best"
 X_MAX_TELEGRAM_VIDEO_BYTES = 45 * 1024 * 1024
 X_ALLOWED_HOSTS = frozenset(
     {
@@ -42,6 +43,37 @@ X_ALLOWED_HOSTS = frozenset(
     }
 )
 X_DOWNLOAD_TIMEOUT_SECONDS = 300
+FXTWITTER_API_BASE = "https://api.fxtwitter.com"
+YT_DOWNLOAD_SUBDIR = "compartilhado/telegram/yt"
+YT_VIDEO_FORMAT = (
+    "bestvideo[vcodec^=avc1][height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+    "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+    "best[ext=mp4][height<=1080]/best[height<=1080]/best"
+)
+YT_MAX_TELEGRAM_VIDEO_BYTES = 45 * 1024 * 1024
+YT_DOWNLOAD_TIMEOUT_SECONDS = 900
+YT_ALLOWED_HOSTS = frozenset(
+    {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "youtu.be",
+        "www.youtu.be",
+    }
+)
+_YT_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_YT_SHORTS_PATH_RE = re.compile(r"^/shorts/([A-Za-z0-9_-]{11})(?:/.*)?$", re.IGNORECASE)
+_GEO_BLOCK_MARKERS = (
+    "not available in your country",
+    "unavailable in your country",
+    "made this video available in your country",
+    "blocked it in your country",
+    "geo-restricted",
+    "georestricted",
+    "geo restriction",
+    "geo-block",
+    "geoblock",
+)
 GOFILE_API_BASE = "https://api.gofile.io"
 GOFILE_FALLBACK_WT = "4fd6sg89d7s6"
 GOFILE_UA = (
@@ -57,7 +89,10 @@ PROGRESS_EDIT_INTERVAL_SECONDS = 12.0
 _GOFILE_URL_RE = re.compile(r"https?://(?:www\.)?gofile\.io/d/([A-Za-z0-9]+)", re.IGNORECASE)
 _URL_CANDIDATE_RE = re.compile(r"https?://[^\s<>'\"]+", re.IGNORECASE)
 _SERIES_KEYWORD_RE = re.compile(r"\bs[eé]rie", re.IGNORECASE)
-_X_STATUS_PATH_RE = re.compile(r"^/(?:i/web|[A-Za-z0-9_]{1,32})/status/[0-9]+(?:/.*)?$", re.IGNORECASE)
+_X_STATUS_PATH_RE = re.compile(
+    r"^/(i/web|[A-Za-z0-9_]{1,32})/status/([0-9]+)(?:/.*)?$",
+    re.IGNORECASE,
+)
 _TRAILING_PUNCT = ".,;:!?)]}>"
 _SAFE_CONTENT_ID_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
 
@@ -180,10 +215,12 @@ def validate_x_url(raw_url: str) -> str | None:
         return None
     if parts.port is not None and parts.port not in (80, 443):
         return None
-    if not _X_STATUS_PATH_RE.fullmatch(parts.path):
+    match = _X_STATUS_PATH_RE.fullmatch(parts.path)
+    if not match:
         return None
-    # Normalize fxtwitter/vxtwitter/twitter to canonical https://x.com/<path> (no tracking query)
-    return urlunsplit(("https", "x.com", parts.path, "", ""))
+    # Normalize fxtwitter/vxtwitter/twitter and strip /video/<n> or /photo/<n> so yt-dlp accepts GIFs
+    user_part, status_id = match.group(1), match.group(2)
+    return urlunsplit(("https", "x.com", f"/{user_part}/status/{status_id}", "", ""))
 
 
 def extract_x_urls(text: str) -> list[str]:
@@ -196,6 +233,75 @@ def extract_x_urls(text: str) -> list[str]:
             seen.add(validated)
             result.append(validated)
     return result
+
+
+def validate_yt_url(raw_url: str) -> str | None:
+    """Strictly validate a YouTube watch/shorts/youtu.be URL and normalize to watch?v=<id>."""
+    url = raw_url.strip().rstrip(_TRAILING_PUNCT)
+    if not url or url.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("https", "http"):
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    host = (parts.hostname or "").lower()
+    if host not in YT_ALLOWED_HOSTS:
+        return None
+    if parts.port is not None and parts.port not in (80, 443):
+        return None
+
+    video_id: str | None = None
+    if host in ("youtu.be", "www.youtu.be"):
+        seg = parts.path.strip("/").split("/", 1)[0]
+        if _YT_VIDEO_ID_RE.fullmatch(seg):
+            video_id = seg
+    elif parts.path.rstrip("/") == "/watch":
+        v_vals = parse_qs(parts.query).get("v", [])
+        if v_vals and _YT_VIDEO_ID_RE.fullmatch(v_vals[0]):
+            video_id = v_vals[0]
+    else:
+        short_match = _YT_SHORTS_PATH_RE.fullmatch(parts.path)
+        if short_match:
+            video_id = short_match.group(1)
+
+    if video_id is None:
+        return None
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def extract_yt_urls(text: str) -> list[str]:
+    """Extract unique validated YouTube video URLs in appearance order."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for candidate in _URL_CANDIDATE_RE.findall(text):
+        validated = validate_yt_url(candidate)
+        if validated is not None and validated not in seen:
+            seen.add(validated)
+            result.append(validated)
+    return result
+
+
+def is_geo_block_error(message: str) -> bool:
+    """Detect YouTube geo-restriction errors from yt-dlp output."""
+    lower = message.lower()
+    return any(marker in lower for marker in _GEO_BLOCK_MARKERS)
+
+
+def _redact_proxy_secret(message: str, proxy: str) -> str:
+    if not proxy:
+        return message
+    redacted = message.replace(proxy, "<YT_PROXY>")
+    try:
+        parts = urlsplit(proxy)
+        if parts.password:
+            redacted = redacted.replace(parts.password, "***")
+    except ValueError:
+        pass
+    return redacted
 
 
 def is_gofile_download_url(url: str) -> bool:
@@ -213,9 +319,10 @@ def is_gofile_download_url(url: str) -> bool:
 
 
 def parse_download_requests(text: str, data_mount: Path = DATA_MOUNT) -> list[DownloadRequest]:
-    """Detect Gofile, Google Drive, and X/Twitter links in user text."""
+    """Detect Gofile, Google Drive, X/Twitter, and YouTube links in user text."""
     dest = resolve_destination(text, data_mount=data_mount)
     x_dest = data_mount / X_DOWNLOAD_SUBDIR
+    yt_dest = data_mount / YT_DOWNLOAD_SUBDIR
     requests: list[DownloadRequest] = []
     for cid in extract_gofile_ids(text):
         requests.append(DownloadRequest(kind="gofile", target=cid, dest=dest))
@@ -223,6 +330,8 @@ def parse_download_requests(text: str, data_mount: Path = DATA_MOUNT) -> list[Do
         requests.append(DownloadRequest(kind="gdrive", target=url, dest=dest))
     for url in extract_x_urls(text):
         requests.append(DownloadRequest(kind="x", target=url, dest=x_dest))
+    for url in extract_yt_urls(text):
+        requests.append(DownloadRequest(kind="yt", target=url, dest=yt_dest))
     return requests
 
 
@@ -239,7 +348,7 @@ def build_gdown_argv(gdown_bin: Path, url: str, dest: Path) -> list[str]:
 
 
 def build_ytdlp_argv(ytdlp_bin: Path, url: str, dest: Path) -> list[str]:
-    """Build a shell=False argv for yt-dlp targeting MP4/H.264-friendly output."""
+    """Build a shell=False argv for yt-dlp targeting MP4/H.264-friendly output for X/Twitter."""
     validated = validate_x_url(url)
     if validated is None:
         raise DownloadError("URL do X/Twitter inválida.")
@@ -261,6 +370,41 @@ def build_ytdlp_argv(ytdlp_bin: Path, url: str, dest: Path) -> list[str]:
         "--",
         validated,
     ]
+
+
+def build_yt_ytdlp_argv(
+    ytdlp_bin: Path,
+    url: str,
+    dest: Path,
+    *,
+    proxy: str = "",
+) -> list[str]:
+    """Build a shell=False argv for yt-dlp targeting H.264/MP4 <=1080p for YouTube."""
+    validated = validate_yt_url(url)
+    if validated is None:
+        raise DownloadError("URL do YouTube inválida.")
+    argv = [
+        str(ytdlp_bin),
+        "--no-playlist",
+        "--restrict-filenames",
+        "--no-part",
+        "--geo-bypass",
+        "-f",
+        YT_VIDEO_FORMAT,
+        "--merge-output-format",
+        "mp4",
+        "-P",
+        str(dest),
+        "-o",
+        "%(title).80s_%(id)s.%(ext)s",
+        "--print",
+        "after_move:filepath",
+    ]
+    clean_proxy = proxy.strip()
+    if clean_proxy:
+        argv.extend(["--proxy", clean_proxy])
+    argv.extend(["--", validated])
+    return argv
 
 
 def _format_size(num_bytes: int) -> str:
@@ -509,6 +653,101 @@ def download_gdrive(
         _set_media_permissions(entry)
 
 
+def _is_twimg_media_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return False
+    if parts.scheme != "https" or parts.username is not None or parts.password is not None:
+        return False
+    host = (parts.hostname or "").lower()
+    return host == "twimg.com" or host.endswith(".twimg.com")
+
+
+def download_x_via_fxtwitter(
+    url: str,
+    dest: Path,
+    *,
+    timeout: int = 60,
+    cancel_event: threading.Event | None = None,
+) -> list[Path]:
+    """Fallback downloader using api.fxtwitter.com for X GIF/video tweets."""
+    validated = validate_x_url(url)
+    if validated is None:
+        raise DownloadError("URL do X/Twitter inválida.")
+    parts = urlsplit(validated)
+    api_url = f"{FXTWITTER_API_BASE}{parts.path}"
+    payload = _http_json(api_url, method="GET", headers={"User-Agent": GOFILE_UA}, timeout=30)
+    tweet = payload.get("tweet")
+    if not isinstance(tweet, dict):
+        raise DownloadError("Resposta inesperada da API fxtwitter.")
+    media = tweet.get("media") if isinstance(tweet.get("media"), dict) else {}
+    items = media.get("videos") if isinstance(media.get("videos"), list) and media.get("videos") else media.get("all")
+    if not isinstance(items, list):
+        return []
+
+    author_raw = ""
+    author = tweet.get("author")
+    if isinstance(author, dict):
+        author_raw = str(author.get("screen_name") or author.get("name") or "")
+    safe_author = re.sub(r"[^A-Za-z0-9_.-]+", "_", author_raw).strip("_") or "x"
+
+    _make_dir(dest)
+    downloaded: list[Path] = []
+    for item in items:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadError("Download cancelado.")
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") not in ("video", "gif"):
+            continue
+        media_url = item.get("url")
+        if not isinstance(media_url, str) or not _is_twimg_media_url(media_url):
+            continue
+        media_id = re.sub(r"[^0-9A-Za-z_-]+", "", str(item.get("id") or tweet.get("id") or "media"))
+        fname = sanitize_filename(f"{safe_author}_{media_id}.mp4", fallback="x_media.mp4")
+        part_path = dest / f"{fname}.part"
+        out_path = dest / fname
+        req = Request(media_url, method="GET", headers={"User-Agent": GOFILE_UA})
+        try:
+            with urlopen(req, timeout=timeout) as resp, part_path.open("wb") as fh:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        part_path.unlink(missing_ok=True)
+                        raise DownloadError("Download cancelado.")
+                    chunk = resp.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+        except (HTTPError, URLError, OSError) as exc:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise DownloadError(f"Falha no fallback fxtwitter ({fname}): {exc}") from None
+        part_path.replace(out_path)
+        _set_media_permissions(out_path)
+        downloaded.append(out_path)
+    return downloaded
+
+
+def _collect_ytdlp_files(stdout: str, dest: Path) -> list[Path]:
+    downloaded: list[Path] = []
+    dest_resolved = dest.resolve()
+    for line in stdout.splitlines():
+        candidate = line.strip()
+        if not candidate:
+            continue
+        path = Path(candidate)
+        try:
+            if path.is_file() and path.resolve().parent == dest_resolved:
+                _set_media_permissions(path)
+                downloaded.append(path)
+        except OSError:
+            continue
+    return downloaded
+
+
 def download_x_video(
     url: str,
     dest: Path,
@@ -518,7 +757,7 @@ def download_x_video(
     cancel_event: threading.Event | None = None,
     on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> list[Path]:
-    """Download an X/Twitter video via yt-dlp (shell=False) into dest."""
+    """Download an X/Twitter video or GIF via yt-dlp (shell=False), with fxtwitter fallback."""
     if not ytdlp_bin.is_file():
         raise DownloadError(f"Utilitário yt-dlp não encontrado em {ytdlp_bin}.")
     _make_dir(dest)
@@ -538,22 +777,57 @@ def download_x_video(
     )
     if rc != 0:
         tail = (stderr or stdout).strip()[-1000:]
+        if "is not a video" in tail.lower() or "no video could be found" in tail.lower():
+            logging.info("yt-dlp rejected X media (%s); trying fxtwitter fallback", tail[:160])
+            fallback_files = download_x_via_fxtwitter(url, dest, cancel_event=cancel_event)
+            if fallback_files:
+                return fallback_files
         raise DownloadError(tail or f"yt-dlp saiu com código {rc}")
 
-    downloaded: list[Path] = []
-    dest_resolved = dest.resolve()
-    for line in stdout.splitlines():
-        candidate = line.strip()
-        if not candidate:
-            continue
-        path = Path(candidate)
-        try:
-            if path.is_file() and path.resolve().parent == dest_resolved:
-                _set_media_permissions(path)
-                downloaded.append(path)
-        except OSError:
-            continue
-    return downloaded
+    return _collect_ytdlp_files(stdout, dest)
+
+
+def download_yt_video(
+    url: str,
+    dest: Path,
+    *,
+    ytdlp_bin: Path = DEFAULT_YTDLP_BIN,
+    proxy: str = "",
+    timeout: int = YT_DOWNLOAD_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+    on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
+) -> list[Path]:
+    """Download a YouTube video via yt-dlp (shell=False) with --geo-bypass and optional YT_PROXY."""
+    if not ytdlp_bin.is_file():
+        raise DownloadError(f"Utilitário yt-dlp não encontrado em {ytdlp_bin}.")
+    _make_dir(dest)
+    clean_proxy = proxy.strip()
+    argv = build_yt_ytdlp_argv(ytdlp_bin, url, dest, proxy=clean_proxy)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": "/tmp",
+        "XDG_CACHE_HOME": "/tmp/ytdlp-cache",
+        "LANG": "C.UTF-8",
+    }
+    rc, stdout, stderr = _run_cancellable_subprocess(
+        argv,
+        env=env,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_proc=on_proc,
+    )
+    if rc != 0:
+        tail = _redact_proxy_secret((stderr or stdout).strip()[-1000:], clean_proxy)
+        if is_geo_block_error(tail) and not clean_proxy:
+            raise DownloadError(
+                "Vídeo bloqueado por região no IP do servidor (Brasil).\n"
+                "Para baixar vídeos com bloqueio geográfico, configure YT_PROXY em "
+                "/etc/default/brina-telegram-bot (ex: socks5h://... ou http://... fora do BR) "
+                "ou use um exit node não-BR."
+            )
+        raise DownloadError(tail or f"yt-dlp saiu com código {rc}")
+
+    return _collect_ytdlp_files(stdout, dest)
 
 
 class DownloadInbox:
@@ -571,6 +845,7 @@ class DownloadInbox:
         notify: Callable[[str, dict | None], int | None] | None = None,
         edit_message: Callable[[int, str, dict | None], None] | None = None,
         send_video: Callable[[Path, str], None] | None = None,
+        yt_proxy: str = "",
     ) -> None:
         self._state = state
         self._data_mount = data_mount
@@ -581,6 +856,7 @@ class DownloadInbox:
         self._notify = notify
         self._edit_message = edit_message
         self._send_video = send_video
+        self._yt_proxy = yt_proxy.strip()
 
         self._wakeup = threading.Event()
         self._stop = threading.Event()
@@ -664,7 +940,12 @@ class DownloadInbox:
         lines: list[str] = []
         buttons: list[list[dict]] = []
         for job_id, req in enqueued:
-            label = {"gofile": "📦 Gofile", "gdrive": "☁️ Google Drive", "x": "🐦 Vídeo do X"}[req.kind]
+            label = {
+                "gofile": "📦 Gofile",
+                "gdrive": "☁️ Google Drive",
+                "x": "🐦 Vídeo/GIF do X",
+                "yt": "▶️ Vídeo do YouTube",
+            }[req.kind]
             lines.append(f"{label} na fila (#{job_id}) → {req.dest}")
             buttons.append([{"text": f"❌ Cancelar #{job_id}", "callback_data": f"dl:cancel:{job_id}"}])
         if rejected:
@@ -812,6 +1093,44 @@ class DownloadInbox:
                 self._state.update_download_job(job_id, status="done", result=summary_lines[0].splitlines()[0][:200])
                 _report(
                     f"✅ #{job_id} Vídeo do X concluído!\n"
+                    + "\n".join(summary_lines)
+                    + f"\nSalvo em {dest}",
+                    active=False,
+                )
+            elif kind == "yt":
+                files = download_yt_video(
+                    target,
+                    dest,
+                    ytdlp_bin=self._ytdlp_bin,
+                    proxy=self._yt_proxy,
+                    cancel_event=cancel_event,
+                    on_proc=self._set_active_proc,
+                )
+                if not files:
+                    self._state.update_download_job(job_id, status="done", result="0 vídeos")
+                    _report(f"⚠️ #{job_id} YouTube: nenhum vídeo encontrado.", active=False)
+                    return
+                summary_lines = []
+                for fpath in files:
+                    size_bytes = fpath.stat().st_size
+                    size_txt = _format_size(size_bytes)
+                    cp_url = build_copyparty_url(fpath, data_mount=self._data_mount)
+                    entry = f"• {fpath.name} ({size_txt})"
+                    if cp_url:
+                        entry += f"\n  {cp_url}"
+                    summary_lines.append(entry)
+                    if (
+                        self._send_video is not None
+                        and fpath.suffix.lower() == ".mp4"
+                        and 0 < size_bytes <= YT_MAX_TELEGRAM_VIDEO_BYTES
+                    ):
+                        try:
+                            self._send_video(fpath, f"▶️ {fpath.name} ({size_txt})")
+                        except Exception as exc:
+                            logging.warning("Failed to send YouTube video back on Telegram: %s", exc)
+                self._state.update_download_job(job_id, status="done", result=summary_lines[0].splitlines()[0][:200])
+                _report(
+                    f"✅ #{job_id} Vídeo do YouTube concluído!\n"
                     + "\n".join(summary_lines)
                     + f"\nSalvo em {dest}",
                     active=False,

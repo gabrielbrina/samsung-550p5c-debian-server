@@ -8,18 +8,24 @@ import unittest
 
 from downloads import (
     DownloadInbox,
+    X_VIDEO_FORMAT,
+    YT_VIDEO_FORMAT,
     build_copyparty_url,
     build_gdown_argv,
+    build_yt_ytdlp_argv,
     build_ytdlp_argv,
     extract_gdrive_urls,
     extract_gofile_ids,
     extract_x_urls,
+    extract_yt_urls,
+    is_geo_block_error,
     is_gofile_download_url,
     parse_download_requests,
     resolve_destination,
     sanitize_filename,
     validate_gdrive_url,
     validate_x_url,
+    validate_yt_url,
 )
 from state import StateStore
 
@@ -112,9 +118,18 @@ class TestDownloads(unittest.TestCase):
             validate_x_url("https://vxtwitter.com/user_name/status/1234567890123456789"),
             canonical,
         )
+        # /video/1 and /photo/1 suffixes must be stripped so yt-dlp accepts X GIFs
+        self.assertEqual(
+            validate_x_url("https://x.com/weasleygn/status/2137232247048618059/video/1"),
+            "https://x.com/weasleygn/status/2137232247048618059",
+        )
+        self.assertEqual(
+            validate_x_url("https://twitter.com/user_name/status/1234567890123456789/photo/1?s=20"),
+            canonical,
+        )
         self.assertEqual(
             extract_x_urls(
-                "olha https://fxtwitter.com/user_name/status/1234567890123456789 "
+                "olha https://fxtwitter.com/user_name/status/1234567890123456789/video/1 "
                 "e duplicado https://x.com/user_name/status/1234567890123456789"
             ),
             [canonical],
@@ -132,24 +147,74 @@ class TestDownloads(unittest.TestCase):
     def test_build_ytdlp_argv(self) -> None:
         ytdlp = Path("/usr/local/bin/yt-dlp")
         dest = Path("/srv/dados/compartilhado/telegram/x")
-        argv = build_ytdlp_argv(ytdlp, "https://vxtwitter.com/foo/status/42?s=20", dest)
+        argv = build_ytdlp_argv(ytdlp, "https://vxtwitter.com/foo/status/42/video/1?s=20", dest)
         self.assertEqual(argv[0], str(ytdlp))
         self.assertIn("--no-playlist", argv)
+        self.assertIn(X_VIDEO_FORMAT, argv)
         self.assertIn("--", argv)
         self.assertEqual(argv[-1], "https://x.com/foo/status/42")
+
+    def test_validate_and_extract_yt_urls(self) -> None:
+        canonical = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        self.assertEqual(validate_yt_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s"), canonical)
+        self.assertEqual(validate_yt_url("https://m.youtube.com/watch?v=dQw4w9WgXcQ"), canonical)
+        self.assertEqual(validate_yt_url("https://youtu.be/dQw4w9WgXcQ?si=abc"), canonical)
+        self.assertEqual(validate_yt_url("https://www.youtube.com/shorts/dQw4w9WgXcQ"), canonical)
+        self.assertEqual(
+            extract_yt_urls(
+                "mira https://youtu.be/dQw4w9WgXcQ e https://m.youtube.com/watch?v=dQw4w9WgXcQ "
+                "e https://youtube.com/shorts/abc123DEF45"
+            ),
+            [canonical, "https://www.youtube.com/watch?v=abc123DEF45"],
+        )
+        for bad in (
+            "https://evil-youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ",
+            "https://user@youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://youtube.com/watch?v=short",
+            "https://youtu.be/",
+            "ftp://youtu.be/dQw4w9WgXcQ",
+        ):
+            self.assertIsNone(validate_yt_url(bad), msg=f"should reject {bad}")
+
+    def test_build_yt_ytdlp_argv_and_geo_bypass(self) -> None:
+        ytdlp = Path("/usr/local/bin/yt-dlp")
+        dest = Path("/srv/dados/compartilhado/telegram/yt")
+        argv = build_yt_ytdlp_argv(ytdlp, "https://youtu.be/dQw4w9WgXcQ", dest)
+        self.assertIn("--geo-bypass", argv)
+        self.assertIn("--no-playlist", argv)
+        self.assertIn(YT_VIDEO_FORMAT, argv)
+        self.assertNotIn("--proxy", argv)
+        self.assertEqual(argv[-1], "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+        argv_proxy = build_yt_ytdlp_argv(
+            ytdlp,
+            "https://youtube.com/shorts/dQw4w9WgXcQ",
+            dest,
+            proxy="socks5h://127.0.0.1:1080",
+        )
+        idx = argv_proxy.index("--proxy")
+        self.assertEqual(argv_proxy[idx + 1], "socks5h://127.0.0.1:1080")
+        self.assertIn("--geo-bypass", argv_proxy)
+
+        self.assertTrue(is_geo_block_error("ERROR: Video unavailable. This video is not available in your country"))
+        self.assertTrue(is_geo_block_error("The uploader has not made this video available in your country"))
+        self.assertFalse(is_geo_block_error("HTTP Error 404: Not Found"))
 
     def test_parse_download_requests_and_unmounted_guard(self) -> None:
         reqs = parse_download_requests(
             "série https://gofile.io/d/Ab12 https://drive.google.com/file/d/Xy34/view "
-            "https://x.com/someone/status/999999",
+            "https://x.com/someone/status/999999 https://youtu.be/dQw4w9WgXcQ",
             data_mount=Path("/srv/dados"),
         )
-        self.assertEqual(len(reqs), 3)
+        self.assertEqual(len(reqs), 4)
         self.assertEqual(reqs[0].kind, "gofile")
         self.assertEqual(reqs[1].kind, "gdrive")
         self.assertEqual(reqs[2].kind, "x")
+        self.assertEqual(reqs[3].kind, "yt")
         self.assertEqual(reqs[0].dest, Path("/srv/dados/midia/series"))
         self.assertEqual(reqs[2].dest, Path("/srv/dados/compartilhado/telegram/x"))
+        self.assertEqual(reqs[3].dest, Path("/srv/dados/compartilhado/telegram/yt"))
 
         inbox = DownloadInbox(ismount=lambda _p: False)
         messages: list[str] = []
@@ -208,6 +273,10 @@ class TestDownloads(unittest.TestCase):
         self.assertEqual(
             build_copyparty_url(Path("/srv/dados/compartilhado/telegram/x/user_12345.mp4")),
             "https://files.home.gabrielbrina.com.br/telegram/x/user_12345.mp4",
+        )
+        self.assertEqual(
+            build_copyparty_url(Path("/srv/dados/compartilhado/telegram/yt/Video_dQw4w9WgXcQ.mp4")),
+            "https://files.home.gabrielbrina.com.br/telegram/yt/Video_dQw4w9WgXcQ.mp4",
         )
         self.assertEqual(
             build_copyparty_url(Path("/srv/dados/midia/filmes")),

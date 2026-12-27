@@ -66,7 +66,8 @@ HELP_TEXT = (
     "/help — esta ajuda\n"
     "Links:\n"
     "• Gofile ou Google Drive → /srv/dados/midia/filmes (adicione 'série' para /srv/dados/midia/series)\n"
-    "• X / Twitter (x.com, twitter.com, fxtwitter.com, vxtwitter.com) → /srv/dados/compartilhado/telegram/x"
+    "• X / Twitter (x.com, twitter.com, fxtwitter.com, vxtwitter.com) → /srv/dados/compartilhado/telegram/x\n"
+    "• YouTube (youtube.com/watch, youtu.be, shorts, m.youtube.com) → /srv/dados/compartilhado/telegram/yt"
 )
 
 
@@ -686,7 +687,7 @@ class CommandHandler:
             return ("📥 Fila de downloads indisponível.", None)
         jobs = self._state.list_download_jobs(limit=5)
         if not jobs:
-            return ("📥 Fila vazia. Envie um link do Gofile, Google Drive ou X!", None)
+            return ("📥 Fila vazia. Envie um link do Gofile, Google Drive, X ou YouTube!", None)
         icons = {
             "queued": "🕒",
             "running": "⏳",

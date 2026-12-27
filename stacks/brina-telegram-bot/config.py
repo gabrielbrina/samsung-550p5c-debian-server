@@ -15,6 +15,7 @@ DEFAULT_STATE_DB_PATH = "/var/lib/brina-telegram-bot/state.db"
 DEFAULT_OPENCODE_BASE_URL = "https://opencode.ai/inference/go/openai/v1/chat/completions"
 DEFAULT_OPENCODE_MODEL = "glm-5.3-flash"
 ALLOWED_OPENCODE_HOST = "opencode.ai"
+ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks5", "socks5h"})
 
 
 class ConfigError(ValueError):
@@ -69,6 +70,24 @@ def validate_opencode_url(url: str) -> str:
     if not parts.path.startswith("/inference/go/"):
         raise ConfigError("OPENCODE_BASE_URL path must start with /inference/go/")
     return url.strip()
+
+
+def validate_proxy_url(raw: str | None) -> str:
+    """Validate optional proxy URL (e.g. YT_PROXY); empty string means disabled."""
+    if raw is None or not raw.strip():
+        return ""
+    url = raw.strip()
+    if url.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise ConfigError("YT_PROXY must not start with '-' or contain whitespace")
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        raise ConfigError(f"YT_PROXY is not a valid URL: {exc}") from None
+    if parts.scheme.lower() not in ALLOWED_PROXY_SCHEMES:
+        raise ConfigError(f"YT_PROXY scheme must be one of {sorted(ALLOWED_PROXY_SCHEMES)}")
+    if not parts.hostname:
+        raise ConfigError("YT_PROXY must include a hostname")
+    return url
 
 
 def read_secret_file(path: Path, label: str, required: bool = True) -> str:
@@ -131,6 +150,7 @@ class Config:
     local_probe_timeout_seconds: int
     state_retention_days: int
     jellyfin_api_key: str = ""
+    yt_proxy: str = ""
 
     @classmethod
     def from_env(
@@ -182,6 +202,8 @@ class Config:
         jellyfin_api_key = source.get("JELLYFIN_API_KEY", "").strip()
         if not jellyfin_api_key:
             jellyfin_api_key = read_secret_file(jellyfin_key_path, "jellyfin.key", required=False)
+
+        yt_proxy = validate_proxy_url(source.get("YT_PROXY"))
 
         return cls(
             allowed_chat_id=allowed_chat_id,
@@ -236,4 +258,5 @@ class Config:
                 source.get("STATE_RETENTION_DAYS"), 14, "STATE_RETENTION_DAYS", 1, 365
             ),
             jellyfin_api_key=jellyfin_api_key,
+            yt_proxy=yt_proxy,
         )

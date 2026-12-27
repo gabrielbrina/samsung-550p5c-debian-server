@@ -12,6 +12,7 @@ from config import (
     DEFAULT_HEALTH_STATUS_PATH,
     parse_allowed_chat_id,
     validate_opencode_url,
+    validate_proxy_url,
 )
 
 
@@ -41,6 +42,15 @@ class TestConfig(unittest.TestCase):
         ):
             with self.assertRaises(ConfigError, msg=f"should reject {bad!r}"):
                 validate_opencode_url(bad)
+
+    def test_validate_proxy_url(self) -> None:
+        self.assertEqual(validate_proxy_url(None), "")
+        self.assertEqual(validate_proxy_url("  "), "")
+        self.assertEqual(validate_proxy_url("socks5h://127.0.0.1:1080"), "socks5h://127.0.0.1:1080")
+        self.assertEqual(validate_proxy_url("http://proxy.example:3128"), "http://proxy.example:3128")
+        for bad in ("-x http://evil", "ftp://proxy:21", "http://bad host:3128", "socks5://"):
+            with self.assertRaises(ConfigError, msg=f"should reject {bad!r}"):
+                validate_proxy_url(bad)
 
     def test_from_env_defaults_and_health_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

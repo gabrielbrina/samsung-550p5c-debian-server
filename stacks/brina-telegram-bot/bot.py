@@ -99,6 +99,7 @@ def run_bot(config: Config) -> int:
             config.allowed_chat_id, msg_id, text, reply_markup=markup
         ),
         send_video=lambda path, caption: telegram.send_video(config.allowed_chat_id, path, caption),
+        yt_proxy=config.yt_proxy,
     )
     inbox.start()
 
