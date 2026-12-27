@@ -11,6 +11,8 @@ home.gabrielbrina.com.br, *.home.gabrielbrina.com.br {
 
 	tls {
 		dns cloudflare {env.CF_API_TOKEN}
+		propagation_delay 10s
+		propagation_timeout -1
 		resolvers 1.1.1.1 1.0.0.1
 	}
 
