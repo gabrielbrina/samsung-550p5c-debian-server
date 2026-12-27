@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 import http.client
+import ipaddress
 import json
 from pathlib import Path
 import random
@@ -14,7 +15,7 @@ import sqlite3
 import subprocess
 import time
 from typing import Any, Callable
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from config import Config
 from opencode_go import OpenCodeGoClient
@@ -31,6 +32,29 @@ JELLYFIN_PORT = 8096
 TAILSCALE_TIMEOUT_SECONDS = 4
 WARRANTY_DAYS_AHEAD = 30
 DIRECT_PLAY_CODECS = frozenset({"h264", "hevc", "h265"})
+
+SILVERBULLET_URL = "https://notes.home.gabrielbrina.com.br"
+MAX_NOTA_CHARS = 2000
+
+READECK_HOST = "127.0.0.1"
+READECK_PORT = 8182
+READECK_URL = "https://save.home.gabrielbrina.com.br/"
+READECK_SETUP_HINT = (
+    "Gere um API token em https://save.home.gabrielbrina.com.br/profile/tokens "
+    "e salve em /etc/brina-telegram-bot/readeck.token"
+)
+
+EZBOOKKEEPING_HOST = "127.0.0.1"
+EZBOOKKEEPING_PORT = 8184
+EZBOOKKEEPING_URL = "https://money.home.gabrielbrina.com.br/"
+EZBOOKKEEPING_SETUP_HINT = (
+    "Configure o token da API do ezBookkeeping em /etc/brina-telegram-bot/ezbookkeeping.token "
+    f"({EZBOOKKEEPING_URL})"
+)
+GASTO_PENDING_TTL_SECONDS = 600
+_BOOKMARK_TRAILING_PUNCT = ".,;:!?)]}>"
+_BRL_AMOUNT_RE = re.compile(r"^(?:R\$\s*)?([0-9][0-9.,]*)\s+(.+)$", re.IGNORECASE)
+_OBFUSCATED_IP_LABEL_RE = re.compile(r"^0x[0-9a-f]+$", re.IGNORECASE)
 
 ALLOWED_UNITS: tuple[str, ...] = (
     "ssh.service",
@@ -62,6 +86,9 @@ HELP_TEXT = (
     "/saude — CPU, SMART e frescor do watchdog\n"
     "/livros — BrinaBooks, BookOrbit e snapshot diário\n"
     "/torrents — qBittorrent e taxas (via watchdog)\n"
+    "/nota <texto> — nota rápida no SilverBullet (Inbox/YYYY-MM-DD.md)\n"
+    "/salvar <URL> [domingo] — salvar link no Readeck (tag domingo opcional)\n"
+    "/gasto <valor> <descrição> — registrar gasto no ezBookkeeping (com confirmação)\n"
     "/go <texto> — perguntar ao OpenCode Go (quando ativado)\n"
     "/help — esta ajuda\n"
     "Links:\n"
@@ -554,6 +581,232 @@ def query_homebox_warranties(
     return expiring
 
 
+def append_silverbullet_note(
+    space_dir: Path,
+    text: str,
+    *,
+    now_ts: float | None = None,
+) -> tuple[bool, str]:
+    """Safely append a timestamped bullet to <space_dir>/Inbox/YYYY-MM-DD.md."""
+    cleaned = text.strip()
+    if not cleaned:
+        return (False, "Uso: /nota <texto>")
+    if len(cleaned) > MAX_NOTA_CHARS:
+        return (False, f"Nota muito longa ({len(cleaned)} > {MAX_NOTA_CHARS} caracteres).")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return (False, "Nota rejeitada: caracteres de controle não são permitidos.")
+    if "../" in cleaned or "..\\" in cleaned:
+        return (False, "Nota rejeitada: sequência de travessia de diretório detectada.")
+
+    ts = time.time() if now_ts is None else now_ts
+    dt = datetime.fromtimestamp(ts)
+    date_str = dt.strftime("%Y-%m-%d")
+    hh_mm = dt.strftime("%H:%M")
+
+    try:
+        space_resolved = space_dir.resolve()
+        inbox_dir = space_dir / "Inbox"
+        if inbox_dir.is_symlink():
+            return (False, "Diretório Inbox inválido (symlink não permitido).")
+        inbox_dir.mkdir(parents=True, exist_ok=True)
+        inbox_resolved = inbox_dir.resolve()
+        if inbox_resolved.parent != space_resolved:
+            return (False, "Diretório Inbox fora de SILVERBULLET_SPACE_DIR.")
+
+        target = inbox_dir / f"{date_str}.md"
+        if target.is_symlink():
+            return (False, "Arquivo de nota inválido (symlink não permitido).")
+        target_resolved = target.resolve()
+        if target_resolved.parent != inbox_resolved or not target_resolved.is_relative_to(space_resolved):
+            return (False, "Caminho de nota fora de SILVERBULLET_SPACE_DIR.")
+
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(f"- {hh_mm} — {cleaned}\n")
+    except OSError as exc:
+        return (False, f"Falha ao salvar nota: {type(exc).__name__}")
+
+    return (True, f"📝 Nota salva em Inbox/{date_str}.md ({hh_mm}).\n{SILVERBULLET_URL}/Inbox/{date_str}")
+
+
+def _is_blocked_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return _is_blocked_ip(addr.ipv4_mapped)
+    return bool(
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def validate_bookmark_url(raw_url: str) -> str | None:
+    """Validate an http/https URL and block private/loopback/internal SSRF targets."""
+    url = raw_url.strip().rstrip(_BOOKMARK_TRAILING_PUNCT)
+    if not url or url.startswith("-") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https"):
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    if parts.port is not None and parts.port not in (80, 443):
+        return None
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return None
+
+    # Check IP literals (IPv4 / IPv6 / IPv4-mapped IPv6).
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        return None if _is_blocked_ip(ip_obj) else url
+
+    # Block localhost / internal DNS suffixes and single-label hosts.
+    if (
+        host == "localhost"
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+        or host.endswith(".home.arpa")
+        or "." not in host
+    ):
+        return None
+
+    # Block obfuscated IPv4 notations (hex labels, pure-digit labels, octal leading zero).
+    labels = host.split(".")
+    if all(lbl.isdigit() or _OBFUSCATED_IP_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return None
+
+    return url
+
+
+def default_readeck_save(
+    url: str,
+    labels: list[str],
+    token: str,
+    timeout: int = 10,
+) -> tuple[bool, str]:
+    """POST a bookmark to local Readeck instance (127.0.0.1:8182)."""
+    body = json.dumps({"url": url, "labels": labels}).encode("utf-8")
+    conn = http.client.HTTPConnection(READECK_HOST, READECK_PORT, timeout=timeout)
+    try:
+        conn.request(
+            "POST",
+            "/api/bookmarks",
+            body=body,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read(4096)
+        if 200 <= resp.status < 300:
+            return (True, f"HTTP {resp.status}")
+        return (False, f"HTTP {resp.status}")
+    except (OSError, http.client.HTTPException) as exc:
+        return (False, type(exc).__name__)
+    finally:
+        conn.close()
+
+
+def parse_brl_expense(arg: str) -> tuple[int, str] | None:
+    """Parse BRL expense like '42,90 mercado' or 'R$ 15.50 café' into (cents, description)."""
+    match = _BRL_AMOUNT_RE.match(arg.strip())
+    if not match:
+        return None
+    raw_num, raw_desc = match.group(1), match.group(2).strip()
+    if not raw_desc or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_desc):
+        return None
+    if len(raw_desc) > 200:
+        return None
+
+    if "," in raw_num and "." in raw_num:
+        # Decide decimal separator by whichever appears last.
+        if raw_num.rfind(",") > raw_num.rfind("."):
+            normalized = raw_num.replace(".", "").replace(",", ".")
+        else:
+            normalized = raw_num.replace(",", "")
+    elif "," in raw_num:
+        parts = raw_num.split(",")
+        if len(parts) != 2 or not parts[1].isdigit() or len(parts[1]) > 2:
+            return None
+        normalized = f"{parts[0]}.{parts[1]}"
+    elif "." in raw_num:
+        parts = raw_num.split(".")
+        if len(parts) == 2 and len(parts[1]) <= 2 and parts[1].isdigit():
+            normalized = f"{parts[0]}.{parts[1]}"
+        elif all(p.isdigit() for p in parts):
+            normalized = "".join(parts)
+        else:
+            return None
+    else:
+        normalized = raw_num
+
+    if not re.fullmatch(r"\d+(?:\.\d{1,2})?", normalized):
+        return None
+    if "." in normalized:
+        reais_s, frac_s = normalized.split(".", 1)
+        cents = int(reais_s) * 100 + int(frac_s.ljust(2, "0"))
+    else:
+        cents = int(normalized) * 100
+    if cents <= 0 or cents > 100_000_000:
+        return None
+    return (cents, raw_desc)
+
+
+def format_brl_cents(cents: int) -> str:
+    reais = cents // 100
+    rem = cents % 100
+    reais_fmt = f"{reais:,}".replace(",", ".")
+    return f"R$ {reais_fmt},{rem:02d}"
+
+
+def default_ezbookkeeping_add(
+    amount_cents: int,
+    description: str,
+    token: str,
+    timeout: int = 10,
+) -> tuple[bool, str]:
+    """POST an expense transaction to local ezBookkeeping API v1 (127.0.0.1:8184)."""
+    payload = {
+        "type": 3,
+        "amount": int(amount_cents),
+        "comment": description,
+        "time": int(time.time()),
+    }
+    body = json.dumps(payload).encode("utf-8")
+    conn = http.client.HTTPConnection(EZBOOKKEEPING_HOST, EZBOOKKEEPING_PORT, timeout=timeout)
+    try:
+        conn.request(
+            "POST",
+            "/api/v1/transactions/add.json",
+            body=body,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read(4096)
+        if 200 <= resp.status < 300:
+            return (True, f"HTTP {resp.status}")
+        return (False, f"HTTP {resp.status}")
+    except (OSError, http.client.HTTPException) as exc:
+        return (False, type(exc).__name__)
+    finally:
+        conn.close()
+
+
 class CommandHandler:
     """Dispatches allowlisted read-only commands plus /go to OpenCodeGoClient."""
 
@@ -568,6 +821,8 @@ class CommandHandler:
         homebox_db_path: Path = HOMEBOX_DB_PATH,
         jellyfin_movies: Callable[[str, int | None, int], list[dict[str, Any]] | None] = default_jellyfin_movies,
         tailscale_status: Callable[[int], dict[str, Any] | None] = default_tailscale_status,
+        readeck_save: Callable[[str, list[str], str, int], tuple[bool, str]] = default_readeck_save,
+        ezbookkeeping_add: Callable[[int, str, str, int], tuple[bool, str]] = default_ezbookkeeping_add,
         systemd_show: Callable[[str, int], str] = default_systemd_show,
         http_probe: Callable[[str, int], str] = default_http_probe,
         clock: Callable[[], float] = time.time,
@@ -581,6 +836,8 @@ class CommandHandler:
         self._homebox_db_path = homebox_db_path
         self._jellyfin_movies = jellyfin_movies
         self._tailscale_status = tailscale_status
+        self._readeck_save = readeck_save
+        self._ezbookkeeping_add = ezbookkeeping_add
         self._systemd_show = systemd_show
         self._http_probe = http_probe
         self._clock = clock
@@ -636,6 +893,12 @@ class CommandHandler:
             return (self.cmd_livros(), None)
         if raw_cmd == "/torrents":
             return (self.cmd_torrents(), None)
+        if raw_cmd == "/nota":
+            return (self.cmd_nota(arg), None)
+        if raw_cmd == "/salvar":
+            return (self.cmd_salvar(arg), None)
+        if raw_cmd == "/gasto":
+            return self.cmd_gasto(arg)
         if raw_cmd == "/go":
             if self._opencode is None:
                 return ("OpenCode Go está desativado (OPENCODE_ENABLED=false).", None)
@@ -971,3 +1234,88 @@ class CommandHandler:
         if not snap.ok or snap.stale:
             lines.append(f"- {self._health_banner(snap)}")
         return "\n".join(lines)
+
+    def cmd_nota(self, arg: str) -> str:
+        space_dir = getattr(self._config, "silverbullet_space_dir", Path("/srv/local/silverbullet/space"))
+        _ok, msg = append_silverbullet_note(space_dir, arg, now_ts=self._clock())
+        return msg
+
+    def cmd_salvar(self, arg: str) -> str:
+        tokens = arg.strip().split()
+        if not tokens:
+            return "Uso: /salvar <URL> [domingo]"
+        url = validate_bookmark_url(tokens[0])
+        if url is None:
+            return "URL inválida ou bloqueada (apenas http/https público)."
+        labels = ["domingo"] if any(t.lower() == "domingo" for t in tokens[1:]) else []
+        token = getattr(self._config, "readeck_api_token", "")
+        if not token:
+            return READECK_SETUP_HINT
+        timeout = max(self._config.local_probe_timeout_seconds + 3, 5)
+        ok, detail = self._readeck_save(url, labels, token, timeout)
+        if not ok:
+            return f"❌ Falha ao salvar no Readeck: {detail}"
+        tag_txt = " (tag: domingo)" if labels else ""
+        return f"🔖 Link salvo no Readeck{tag_txt}.\n{READECK_URL}"
+
+    def cmd_gasto(self, arg: str) -> tuple[str, dict[str, Any] | None]:
+        parsed = parse_brl_expense(arg)
+        if parsed is None:
+            return ("Uso: /gasto <valor> <descrição>\nEx: /gasto 42,90 mercado", None)
+        if self._state is None:
+            return ("Estado SQLite indisponível para confirmar gasto.", None)
+        cents, description = parsed
+        action_id = self._state.create_pending_action(
+            "gasto",
+            {"amount_cents": cents, "description": description},
+            ttl_seconds=GASTO_PENDING_TTL_SECONDS,
+        )
+        amount_txt = format_brl_cents(cents)
+        text = (
+            "💸 Confirmar gasto?\n"
+            f"Valor: {amount_txt}\n"
+            f"Descrição: {description}\n"
+            "(Expira em 10 min)"
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ Confirmar", "callback_data": f"gasto:ok:{action_id}"},
+                    {"text": "❌ Cancelar", "callback_data": f"gasto:no:{action_id}"},
+                ]
+            ]
+        }
+        return (text, markup)
+
+    def handle_gasto_callback(self, action: str, raw_id: str) -> tuple[str, str]:
+        if action not in ("ok", "no") or not raw_id.isascii() or not raw_id.isdigit():
+            return ("Ação inválida.", "Ação de gasto inválida.")
+        if self._state is None:
+            return ("Estado indisponível.", "Erro: estado SQLite indisponível.")
+        new_status = "confirmed" if action == "ok" else "cancelled"
+        status, payload = self._state.consume_pending_action(int(raw_id), "gasto", new_status=new_status)
+        if status == "expired":
+            return ("Confirmação expirada.", "⌛ Confirmação de gasto expirada (limite de 10 min).")
+        if status != "ok" or payload is None:
+            return ("Ação já processada.", "ℹ️ Este gasto já foi processado ou não existe.")
+
+        cents = int(payload.get("amount_cents", 0))
+        desc = str(payload.get("description", ""))
+        amount_txt = format_brl_cents(cents)
+        if action == "no":
+            return ("Gasto cancelado.", f"❌ Gasto cancelado: {amount_txt} — {desc}")
+
+        token = getattr(self._config, "ezbookkeeping_token", "")
+        if not token:
+            return (
+                "Token não configurado.",
+                f"ℹ️ Gasto de {amount_txt} ({desc}) não enviado.\n{EZBOOKKEEPING_SETUP_HINT}",
+            )
+        timeout = max(self._config.local_probe_timeout_seconds + 3, 5)
+        ok, detail = self._ezbookkeeping_add(cents, desc, token, timeout)
+        if ok:
+            return ("Gasto registrado!", f"✅ Gasto registrado: {amount_txt} — {desc}\n{EZBOOKKEEPING_URL}")
+        return (
+            "Erro ao registrar.",
+            f"❌ Falha ao registrar gasto ({amount_txt} — {desc}): {detail}\n{EZBOOKKEEPING_URL}",
+        )

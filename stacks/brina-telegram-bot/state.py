@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import sqlite3
 import time
-from typing import Callable
+from typing import Any, Callable
 
 
 def _utc_day(ts: float) -> str:
@@ -110,6 +111,21 @@ class StateStore:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_download_jobs_status ON download_jobs(status, id);"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending_actions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pending_actions_status ON pending_actions(status, expires_at);"
             )
             conn.execute("COMMIT;")
         except Exception:
@@ -318,8 +334,12 @@ class StateStore:
                 "DELETE FROM download_jobs WHERE status IN ('done', 'failed', 'cancelled') AND updated_at < ?;",
                 (cutoff,),
             )
+            cur4 = conn.execute(
+                "DELETE FROM pending_actions WHERE expires_at < ?;",
+                (cutoff,),
+            )
             conn.execute("COMMIT;")
-            return int(cur1.rowcount) + int(cur2.rowcount) + int(cur3.rowcount)
+            return int(cur1.rowcount) + int(cur2.rowcount) + int(cur3.rowcount) + int(cur4.rowcount)
         except Exception:
             conn.execute("ROLLBACK;")
             raise
@@ -519,5 +539,86 @@ class StateStore:
                 (int(limit),),
             ).fetchall()
             return [dict(r) for r in active] + [dict(r) for r in recent]
+        finally:
+            conn.close()
+
+    def create_pending_action(
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        ttl_seconds: int = 600,
+    ) -> int:
+        now = self._clock()
+        expires_at = now + max(1, int(ttl_seconds))
+        encoded = json.dumps(payload, ensure_ascii=False)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cur = conn.execute(
+                """
+                INSERT INTO pending_actions(kind, payload_json, status, created_at, expires_at)
+                VALUES (?, ?, 'pending', ?, ?);
+                """,
+                (kind, encoded, now, expires_at),
+            )
+            action_id = int(cur.lastrowid)
+            conn.execute("COMMIT;")
+            return action_id
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def consume_pending_action(
+        self,
+        action_id: int,
+        kind: str,
+        *,
+        new_status: str = "confirmed",
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Atomically transition a pending action once. Returns (status, payload_or_none)."""
+        now = self._clock()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                """
+                SELECT id, kind, payload_json, status, expires_at
+                FROM pending_actions
+                WHERE id = ? AND kind = ?;
+                """,
+                (int(action_id), kind),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK;")
+                return ("not_found", None)
+            cur_status = str(row["status"])
+            if cur_status != "pending":
+                conn.execute("ROLLBACK;")
+                return (cur_status, None)
+            if now > float(row["expires_at"]):
+                conn.execute(
+                    "UPDATE pending_actions SET status = 'expired' WHERE id = ?;",
+                    (int(action_id),),
+                )
+                conn.execute("COMMIT;")
+                return ("expired", None)
+            conn.execute(
+                "UPDATE pending_actions SET status = ? WHERE id = ?;",
+                (new_status, int(action_id)),
+            )
+            conn.execute("COMMIT;")
+            try:
+                data = json.loads(str(row["payload_json"]))
+            except (ValueError, TypeError):
+                return ("invalid", None)
+            if not isinstance(data, dict):
+                return ("invalid", None)
+            return ("ok", data)
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
         finally:
             conn.close()

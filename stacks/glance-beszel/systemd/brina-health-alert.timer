@@ -1,0 +1,11 @@
+[Unit]
+Description=Run BRINA health to Telegram alert bridge every 1 minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=15s
+Unit=brina-health-alert.service
+
+[Install]
+WantedBy=timers.target

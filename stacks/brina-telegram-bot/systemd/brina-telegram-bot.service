@@ -46,7 +46,7 @@ SystemCallFilter=~listen accept accept4
 StateDirectory=brina-telegram-bot
 StateDirectoryMode=0700
 ReadOnlyPaths=-/run/brina-health/public -/srv/dados/compartilhado/kindle/sunday-edition -/srv/local/homebox/data
-ReadWritePaths=-/srv/dados/midia/filmes -/srv/dados/midia/series -/srv/dados/compartilhado/telegram/x -/srv/dados/compartilhado/telegram/yt
+ReadWritePaths=-/srv/dados/midia/filmes -/srv/dados/midia/series -/srv/dados/compartilhado/telegram/x -/srv/dados/compartilhado/telegram/yt -/srv/local/silverbullet/space
 InaccessiblePaths=-/run/docker.sock -/run/containerd
 
 [Install]

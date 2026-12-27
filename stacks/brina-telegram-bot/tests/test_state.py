@@ -115,6 +115,22 @@ class TestStateStore(unittest.TestCase):
         removed = self.store.prune_old_records()
         self.assertEqual(removed, 2)
 
+    def test_pending_actions_confirm_cancel_and_expiry(self) -> None:
+        aid = self.store.create_pending_action("gasto", {"amount_cents": 4290, "description": "mercado"}, ttl_seconds=600)
+        status, payload = self.store.consume_pending_action(aid, "gasto", new_status="confirmed")
+        self.assertEqual(status, "ok")
+        self.assertEqual(payload, {"amount_cents": 4290, "description": "mercado"})
+        # Second consume returns already-confirmed status
+        status2, payload2 = self.store.consume_pending_action(aid, "gasto", new_status="confirmed")
+        self.assertEqual(status2, "confirmed")
+        self.assertIsNone(payload2)
+
+        aid_exp = self.store.create_pending_action("gasto", {"amount_cents": 100, "description": "cafe"}, ttl_seconds=600)
+        self.now += 601.0
+        status_e, payload_e = self.store.consume_pending_action(aid_exp, "gasto", new_status="confirmed")
+        self.assertEqual(status_e, "expired")
+        self.assertIsNone(payload_e)
+
 
 if __name__ == "__main__":
     unittest.main()

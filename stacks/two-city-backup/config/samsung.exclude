@@ -1,11 +1,12 @@
 # Restic exclude rules for Samsung 550P5C -> Surface Pro 4
 # Never back up offsite replicas, pCloud staging, caches, media, or transient runtime data.
+# NOTE: Do NOT exclude /srv/dados/two-city-work here — that is the deterministic staging root
+# (/srv/dados/two-city-work/current) passed to `restic backup`. It is isolated from pCloud in
+# integration/pcloud-isolation.patch and systemd/samsung/samsung-backup.service.d/30-two-city-isolation.conf.
 /srv/dados/offsite
 /srv/dados/offsite/**
 /srv/dados/backups
 /srv/dados/backups/**
-/srv/dados/two-city-work
-/srv/dados/two-city-work/**
 /srv/offsite
 /srv/two-city-jail
 /var/cache/two-city
@@ -14,6 +15,12 @@
 **/*.tmp
 **/*.lock
 **/*.pid
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/*.sqlite3-wal
+**/*.sqlite3-shm
 **/cache/**
 **/transcodes/**
 **/metadata/library/**

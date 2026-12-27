@@ -70,6 +70,9 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.opencode_rate_limit_rpm, 2)
             self.assertEqual(cfg.opencode_daily_max_requests, 20)
             self.assertEqual(cfg.opencode_daily_max_tokens, 30000)
+            self.assertEqual(str(cfg.silverbullet_space_dir), "/srv/local/silverbullet/space")
+            self.assertEqual(cfg.readeck_api_token, "")
+            self.assertEqual(cfg.ezbookkeeping_token, "")
 
     def test_from_env_uses_credentials_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

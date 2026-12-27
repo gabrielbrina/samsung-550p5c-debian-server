@@ -1,0 +1,20 @@
+[Unit]
+Description=BRINA health to Telegram alert bridge
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -B /usr/local/libexec/brina-home/health-alert-bridge.py --status /run/brina-health/public/status.json --state /var/lib/brina-health/alert-state.json --alert-bin /usr/local/sbin/brina-alert --max-stale-seconds 900
+MemoryMax=48M
+CPUQuota=15%
+Nice=15
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=true
+ProtectHome=read-only
+PrivateTmp=true
+StateDirectory=brina-health
+StateDirectoryMode=0700
+TimeoutStartSec=30s

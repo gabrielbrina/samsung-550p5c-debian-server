@@ -24,6 +24,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -195,6 +196,128 @@ def write_sha256_manifest(root: Path) -> int:
     return len(entries)
 
 
+def _is_valid_uuid(name: str) -> bool:
+    try:
+        parsed = uuid.UUID(name)
+    except ValueError:
+        return False
+    return str(parsed) == name.lower()
+
+
+def stage_sqlite_dir(src_dir: Path, dst_dir: Path, deadline_s: int, label: str) -> int:
+    """Fail-safe hot backup of top-level SQLite DBs in src_dir (skips if src_dir absent)."""
+    if not src_dir.exists():
+        return 0
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        fail(f"{label} data dir is not a real non-symlink directory: {src_dir}")
+    assert_no_symlink_components(src_dir)
+    if is_forbidden_path(src_dir):
+        fail(f"Refusing forbidden {label} source path: {src_dir}")
+    count = 0
+    for candidate in sorted(src_dir.iterdir(), key=lambda p: p.name):
+        if candidate.is_symlink():
+            continue
+        if candidate.is_file() and candidate.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+            sqlite_hot_backup(candidate, dst_dir / candidate.name, deadline_s)
+            count += 1
+    return count
+
+
+def stage_silverbullet_notes(src_dir: Path, dst_dir: Path) -> int:
+    """Fail-safe copy of *.md notes from SilverBullet space (skips if src_dir absent)."""
+    if not src_dir.exists():
+        return 0
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        fail(f"SilverBullet space dir is not a real non-symlink directory: {src_dir}")
+    assert_no_symlink_components(src_dir)
+    if is_forbidden_path(src_dir):
+        fail(f"Refusing forbidden SilverBullet source path: {src_dir}")
+    count = 0
+    for root, dirs, files in os.walk(src_dir, followlinks=False):
+        root_p = Path(root)
+        # Skip hidden directories (e.g. .git, .silverbullet caches)
+        dirs[:] = [d for d in sorted(dirs) if not d.startswith(".") and not (root_p / d).is_symlink()]
+        for f in sorted(files):
+            if not f.lower().endswith(".md"):
+                continue
+            fp = root_p / f
+            if fp.is_symlink() or not fp.is_file():
+                continue
+            rel = fp.relative_to(src_dir)
+            target = dst_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(fp, target, follow_symlinks=False)
+            count += 1
+    return count
+
+
+def stage_homebox(src_dir: Path, dst_dir: Path, deadline_s: int) -> dict[str, int]:
+    """Fail-safe staging of Homebox SQLite DB + data/blobs/ (skips if src_dir absent)."""
+    if not src_dir.exists():
+        return {"dbs": 0, "blobs": 0}
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        fail(f"Homebox data dir is not a real non-symlink directory: {src_dir}")
+    assert_no_symlink_components(src_dir)
+    if is_forbidden_path(src_dir):
+        fail(f"Refusing forbidden Homebox source path: {src_dir}")
+    db_count = stage_sqlite_dir(src_dir, dst_dir, deadline_s, "Homebox")
+    blob_count = 0
+    blobs_dir = src_dir / "blobs"
+    if blobs_dir.exists():
+        if blobs_dir.is_symlink() or not blobs_dir.is_dir():
+            fail(f"Homebox blobs dir is not a real non-symlink directory: {blobs_dir}")
+        blob_count = copy_tree_no_symlinks(blobs_dir, dst_dir / "blobs")
+    return {"dbs": db_count, "blobs": blob_count}
+
+
+def stage_changedetection_allowlist(src_dir: Path, dst_dir: Path) -> int:
+    """Fail-safe positive allowlist copy for ChangeDetection JSON config/watches."""
+    if not src_dir.exists():
+        return 0
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        fail(f"ChangeDetection datastore is not a real non-symlink directory: {src_dir}")
+    assert_no_symlink_components(src_dir)
+    if is_forbidden_path(src_dir):
+        fail(f"Refusing forbidden ChangeDetection source path: {src_dir}")
+
+    allowed_uuid_files = ("watch.json", "tag.json")
+    collected: list[tuple[Path, bytes]] = []
+
+    def read_validated_json(path: Path) -> bytes:
+        if path.is_symlink() or not path.is_file():
+            fail(f"Refusing non-regular or symlink ChangeDetection file: {path}")
+        raw = path.read_bytes()
+        try:
+            json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            fail(f"Invalid JSON in ChangeDetection file {path}: {exc}")
+        return raw
+
+    root_cfg = src_dir / "changedetection.json"
+    if root_cfg.exists() or root_cfg.is_symlink():
+        collected.append((Path("changedetection.json"), read_validated_json(root_cfg)))
+
+    for entry in sorted(src_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink():
+            if _is_valid_uuid(entry.name):
+                fail(f"Refusing symlinked ChangeDetection UUID dir: {entry}")
+            continue
+        if not entry.is_dir() or not _is_valid_uuid(entry.name):
+            continue
+        for fname in allowed_uuid_files:
+            cand = entry / fname
+            if not (cand.exists() or cand.is_symlink()):
+                continue
+            collected.append((Path(entry.name) / fname, read_validated_json(cand)))
+
+    for rel, raw in collected:
+        target = dst_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        os.chmod(target, 0o600)
+    return len(collected)
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Stage Samsung essential files for two-city restic backup.")
     ap.add_argument("--dest", required=True, help="Empty destination staging directory (must not be symlink)")
@@ -204,6 +327,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--jellyfin-etc", default=os.environ.get("JELLYFIN_ETC_DIR", "/etc/jellyfin"))
     ap.add_argument("--qbt-config", default=os.environ.get("QBT_CONFIG_DIR", "/home/qbittorrent/.config/qBittorrent"))
     ap.add_argument("--qbt-bt-backup", default=os.environ.get("QBT_BT_BACKUP_DIR", "/home/qbittorrent/.local/share/qBittorrent/BT_backup"))
+    ap.add_argument("--readeck-data", default=os.environ.get("READECK_DATA_DIR", "/srv/local/readeck/data"))
+    ap.add_argument("--silverbullet-space", default=os.environ.get("SILVERBULLET_SPACE_DIR", "/srv/local/silverbullet/space"))
+    ap.add_argument("--ezbookkeeping-data", default=os.environ.get("EZBOOKKEEPING_DATA_DIR", "/srv/local/ezbookkeeping/data"))
+    ap.add_argument("--homebox-data", default=os.environ.get("HOMEBOX_DATA_DIR", "/srv/local/homebox/data"))
+    ap.add_argument("--changedetection-dir", default=os.environ.get("CHANGEDETECTION_DATA_DIR", "/srv/local/changedetection/datastore"))
     ap.add_argument("--files-list", default=os.environ.get("TWO_CITY_FILES_LIST", ""))
     ap.add_argument("--sqlite-deadline", type=int, default=int(os.environ.get("SQLITE_DEADLINE_SECONDS", "120")))
     return ap.parse_args()
@@ -274,7 +402,16 @@ def main() -> None:
     ):
         fail("qBittorrent BT_backup contains no .torrent or .fastresume files")
 
-    # 4. Optional allowlist files
+    # 4. Five new apps (fail-safe: skip if source dir absent)
+    readeck_dbs = stage_sqlite_dir(Path(args.readeck_data), dest / "readeck", args.sqlite_deadline, "Readeck")
+    if readeck_dbs == 0 and (Path(args.readeck_data) / "data").is_dir():
+        readeck_dbs = stage_sqlite_dir(Path(args.readeck_data) / "data", dest / "readeck", args.sqlite_deadline, "Readeck")
+    sb_notes = stage_silverbullet_notes(Path(args.silverbullet_space), dest / "silverbullet")
+    ebk_dbs = stage_sqlite_dir(Path(args.ezbookkeeping_data), dest / "ezbookkeeping", args.sqlite_deadline, "ezBookkeeping")
+    hb_stats = stage_homebox(Path(args.homebox_data), dest / "homebox", args.sqlite_deadline)
+    cd_files = stage_changedetection_allowlist(Path(args.changedetection_dir), dest / "changedetection")
+
+    # 5. Optional allowlist files
     allowlist_count = 0
     if args.files_list:
         allowlist_count = copy_allowlist(Path(args.files_list), dest / "system")
@@ -284,6 +421,12 @@ def main() -> None:
         "created_at": datetime.now(timezone.utc).isoformat(),
         "brinabooks_snapshot": latest_bb.name,
         "jellyfin_db_count": jf_db_count,
+        "readeck_db_count": readeck_dbs,
+        "silverbullet_note_count": sb_notes,
+        "ezbookkeeping_db_count": ebk_dbs,
+        "homebox_db_count": hb_stats["dbs"],
+        "homebox_blob_count": hb_stats["blobs"],
+        "changedetection_file_count": cd_files,
         "allowlist_file_count": allowlist_count,
     }
     meta_path = dest / "metadata.json"

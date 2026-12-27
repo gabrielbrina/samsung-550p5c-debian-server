@@ -11,15 +11,25 @@ import unittest
 
 from commands import (
     BRINAFLIX_URL,
+    EZBOOKKEEPING_SETUP_HINT,
+    EZBOOKKEEPING_URL,
+    HELP_TEXT,
     HOMEBOX_URL,
+    READECK_SETUP_HINT,
+    READECK_URL,
+    SILVERBULLET_URL,
     CommandHandler,
+    append_silverbullet_note,
     find_latest_sunday_edition,
+    format_brl_cents,
     format_tailscale_route_report,
     load_health_snapshot,
+    parse_brl_expense,
     parse_cinema_max_minutes,
     query_homebox_warranties,
     resolve_sunday_edition_file,
     sample_local_movies,
+    validate_bookmark_url,
 )
 from config import Config
 from state import StateStore
@@ -28,7 +38,14 @@ FIXTURES = Path(__file__).parent / "fixtures"
 NOW_TS = datetime(2026, 12, 26, 0, 50, 0, tzinfo=timezone.utc).timestamp()
 
 
-def _make_config(health_path: Path, *, jellyfin_api_key: str = "") -> Config:
+def _make_config(
+    health_path: Path,
+    *,
+    jellyfin_api_key: str = "",
+    silverbullet_space_dir: Path | None = None,
+    readeck_api_token: str = "",
+    ezbookkeeping_token: str = "",
+) -> Config:
     return Config(
         allowed_chat_id=123456789,
         telegram_token="tg-dummy",
@@ -54,6 +71,9 @@ def _make_config(health_path: Path, *, jellyfin_api_key: str = "") -> Config:
         local_probe_timeout_seconds=2,
         state_retention_days=14,
         jellyfin_api_key=jellyfin_api_key,
+        silverbullet_space_dir=silverbullet_space_dir or Path("/srv/local/silverbullet/space"),
+        readeck_api_token=readeck_api_token,
+        ezbookkeeping_token=ezbookkeeping_token,
     )
 
 
@@ -351,6 +371,202 @@ class TestCommands(unittest.TestCase):
             self.assertNotIn("Monitor Longe", hoje_txt)
             self.assertNotIn("Vitalicio", hoje_txt)
             self.assertNotIn("Arquivado", hoje_txt)
+
+    def test_help_text_lists_glue_commands(self) -> None:
+        self.assertIn("/nota", HELP_TEXT)
+        self.assertIn("/salvar", HELP_TEXT)
+        self.assertIn("/gasto", HELP_TEXT)
+
+    def test_nota_silverbullet_capture_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            space = Path(tmp) / "space"
+            space.mkdir()
+            h = CommandHandler(
+                _make_config(FIXTURES / "watchdog-ok.json", silverbullet_space_dir=space),
+                clock=lambda: NOW_TS,
+            )
+            date_str = datetime.fromtimestamp(NOW_TS).strftime("%Y-%m-%d")
+            hh_mm = datetime.fromtimestamp(NOW_TS).strftime("%H:%M")
+
+            out = h.handle("/nota Comprar café em grãos")
+            self.assertIn(f"Inbox/{date_str}.md", out)
+            self.assertIn(f"{SILVERBULLET_URL}/Inbox/{date_str}", out)
+
+            note_file = space / "Inbox" / f"{date_str}.md"
+            self.assertTrue(note_file.is_file())
+            self.assertEqual(
+                note_file.read_text(encoding="utf-8"),
+                f"- {hh_mm} — Comprar café em grãos\n",
+            )
+
+            # Append second line
+            h.handle("/nota Ideia para domingo...")
+            lines = note_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[1].endswith("— Ideia para domingo..."))
+
+            # Reject empty, oversized, control chars, traversal
+            self.assertIn("Uso: /nota", h.handle("/nota"))
+            ok_big, msg_big = append_silverbullet_note(space, "x" * 2001, now_ts=NOW_TS)
+            self.assertFalse(ok_big)
+            self.assertIn("2000", msg_big)
+            ok_ctrl, _ = append_silverbullet_note(space, "linha1\nlinha2", now_ts=NOW_TS)
+            self.assertFalse(ok_ctrl)
+            ok_nul, _ = append_silverbullet_note(space, "abc\x00def", now_ts=NOW_TS)
+            self.assertFalse(ok_nul)
+            ok_trav, _ = append_silverbullet_note(space, "../secret", now_ts=NOW_TS)
+            self.assertFalse(ok_trav)
+
+            # Reject symlinked Inbox pointing outside space
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            sym_space = Path(tmp) / "sym_space"
+            sym_space.mkdir()
+            (sym_space / "Inbox").symlink_to(outside)
+            ok_sym, _ = append_silverbullet_note(sym_space, "teste", now_ts=NOW_TS)
+            self.assertFalse(ok_sym)
+
+    def test_salvar_readeck_unconfigured_configured_and_ssrf(self) -> None:
+        # SSRF rejection
+        for bad in (
+            "ftp://example.com/a",
+            "file:///etc/passwd",
+            "http://127.0.0.1/admin",
+            "http://localhost:8182/api/bookmarks",
+            "http://192.168.1.10/",
+            "http://10.0.0.1/",
+            "http://172.16.0.5/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://user:pass@example.com/",
+            "https://example.com:8443/x",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://router.local/",
+            "http://intranet/",
+        ):
+            self.assertIsNone(validate_bookmark_url(bad), f"should block {bad!r}")
+
+        self.assertEqual(
+            validate_bookmark_url("https://example.com/post?a=1,"),
+            "https://example.com/post?a=1",
+        )
+
+        # Unconfigured token -> concise setup hint
+        h_no_tok = CommandHandler(
+            _make_config(FIXTURES / "watchdog-ok.json", readeck_api_token=""),
+            clock=lambda: NOW_TS,
+        )
+        self.assertEqual(h_no_tok.handle("/salvar https://example.com/artigo"), READECK_SETUP_HINT)
+        self.assertIn("bloqueada", h_no_tok.handle("/salvar http://127.0.0.1:8182/secret"))
+        self.assertIn("Uso: /salvar", h_no_tok.handle("/salvar"))
+
+        # Configured token -> POSTs with/without 'domingo'
+        calls: list[tuple[str, list[str], str]] = []
+
+        def fake_save(url: str, labels: list[str], token: str, _timeout: int) -> tuple[bool, str]:
+            calls.append((url, labels, token))
+            return (True, "HTTP 202")
+
+        h_ok = CommandHandler(
+            _make_config(FIXTURES / "watchdog-ok.json", readeck_api_token="tok-readeck-dummy"),
+            readeck_save=fake_save,
+            clock=lambda: NOW_TS,
+        )
+        r1 = h_ok.handle("/salvar https://example.com/longread domingo")
+        self.assertIn("domingo", r1)
+        self.assertIn(READECK_URL, r1)
+        r2 = h_ok.handle("/salvar https://example.com/quick")
+        self.assertNotIn("domingo", r2)
+        self.assertIn(READECK_URL, r2)
+        self.assertEqual(
+            calls,
+            [
+                ("https://example.com/longread", ["domingo"], "tok-readeck-dummy"),
+                ("https://example.com/quick", [], "tok-readeck-dummy"),
+            ],
+        )
+
+    def test_gasto_parsing_and_confirm_cancel_callbacks(self) -> None:
+        self.assertEqual(parse_brl_expense("42,90 mercado"), (4290, "mercado"))
+        self.assertEqual(parse_brl_expense("R$ 15.50 café"), (1550, "café"))
+        self.assertEqual(parse_brl_expense("R$1.234,56 geladeira nova"), (123456, "geladeira nova"))
+        self.assertEqual(parse_brl_expense("50 gasolina"), (5000, "gasolina"))
+        self.assertEqual(format_brl_cents(4290), "R$ 42,90")
+        self.assertEqual(format_brl_cents(123456), "R$ 1.234,56")
+        for bad in ("", "42,90", "0 mercado", "0,00 mercado", "-10 mercado", "abc mercado"):
+            self.assertIsNone(parse_brl_expense(bad), f"should reject {bad!r}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [NOW_TS]
+            store = StateStore(Path(tmp) / "state.db", clock=lambda: now[0])
+            sent: list[tuple[int, str, str]] = []
+
+            def fake_add(cents: int, desc: str, token: str, _timeout: int) -> tuple[bool, str]:
+                sent.append((cents, desc, token))
+                return (True, "HTTP 200")
+
+            h = CommandHandler(
+                _make_config(FIXTURES / "watchdog-ok.json", ezbookkeeping_token="tok-ez-dummy"),
+                state=store,
+                ezbookkeeping_add=fake_add,
+                clock=lambda: now[0],
+            )
+
+            # Confirm flow (configured)
+            txt, kb = h.handle_with_markup("/gasto 42,90 mercado")
+            self.assertIn("R$ 42,90", txt)
+            self.assertIn("mercado", txt)
+            self.assertIsNotNone(kb)
+            assert kb is not None
+            ok_cb = kb["inline_keyboard"][0][0]["callback_data"]
+            self.assertTrue(ok_cb.startswith("gasto:ok:"))
+            action_id = ok_cb.split(":", 2)[2]
+
+            toast, edited = h.handle_gasto_callback("ok", action_id)
+            self.assertIn("registrado", toast.lower())
+            self.assertIn(EZBOOKKEEPING_URL, edited)
+            self.assertEqual(sent, [(4290, "mercado", "tok-ez-dummy")])
+
+            # Double-confirm rejected
+            toast2, _ = h.handle_gasto_callback("ok", action_id)
+            self.assertIn("já processada", toast2.lower())
+            self.assertEqual(len(sent), 1)
+
+            # Cancel flow
+            _txt_c, kb_c = h.handle_with_markup("/gasto R$ 15.50 café")
+            assert kb_c is not None
+            no_id = kb_c["inline_keyboard"][0][1]["callback_data"].split(":", 2)[2]
+            toast_c, edited_c = h.handle_gasto_callback("no", no_id)
+            self.assertIn("cancelado", toast_c.lower())
+            self.assertIn("R$ 15,50", edited_c)
+            self.assertEqual(len(sent), 1)
+
+            # Unconfigured token flow
+            h_no_tok = CommandHandler(
+                _make_config(FIXTURES / "watchdog-ok.json", ezbookkeeping_token=""),
+                state=store,
+                ezbookkeeping_add=fake_add,
+                clock=lambda: now[0],
+            )
+            _txt_u, kb_u = h_no_tok.handle_with_markup("/gasto 20 padaria")
+            assert kb_u is not None
+            u_id = kb_u["inline_keyboard"][0][0]["callback_data"].split(":", 2)[2]
+            toast_u, edited_u = h_no_tok.handle_gasto_callback("ok", u_id)
+            self.assertIn("não configurado", toast_u.lower())
+            self.assertIn(EZBOOKKEEPING_SETUP_HINT, edited_u)
+            self.assertEqual(len(sent), 1)
+
+            # Expired action flow (>10 min)
+            _txt_e, kb_e = h.handle_with_markup("/gasto 99 livro")
+            assert kb_e is not None
+            e_id = kb_e["inline_keyboard"][0][0]["callback_data"].split(":", 2)[2]
+            now[0] += 601.0
+            toast_e, edited_e = h.handle_gasto_callback("ok", e_id)
+            self.assertIn("expirada", toast_e.lower())
+            self.assertIn("expirada", edited_e.lower())
+            self.assertEqual(len(sent), 1)
 
 
 if __name__ == "__main__":

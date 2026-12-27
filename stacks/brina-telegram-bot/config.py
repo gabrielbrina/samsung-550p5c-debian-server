@@ -16,6 +16,7 @@ DEFAULT_OPENCODE_BASE_URL = "https://opencode.ai/inference/go/openai/v1/chat/com
 DEFAULT_OPENCODE_MODEL = "glm-5.3-flash"
 ALLOWED_OPENCODE_HOST = "opencode.ai"
 ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks5", "socks5h"})
+DEFAULT_SILVERBULLET_SPACE_DIR = "/srv/local/silverbullet/space"
 
 
 class ConfigError(ValueError):
@@ -151,6 +152,9 @@ class Config:
     state_retention_days: int
     jellyfin_api_key: str = ""
     yt_proxy: str = ""
+    silverbullet_space_dir: Path = Path(DEFAULT_SILVERBULLET_SPACE_DIR)
+    readeck_api_token: str = ""
+    ezbookkeeping_token: str = ""
 
     @classmethod
     def from_env(
@@ -204,6 +208,33 @@ class Config:
             jellyfin_api_key = read_secret_file(jellyfin_key_path, "jellyfin.key", required=False)
 
         yt_proxy = validate_proxy_url(source.get("YT_PROXY"))
+
+        silverbullet_space_dir = Path(
+            source.get("SILVERBULLET_SPACE_DIR", DEFAULT_SILVERBULLET_SPACE_DIR).strip()
+            or DEFAULT_SILVERBULLET_SPACE_DIR
+        )
+
+        readeck_token_path = resolve_credential_path(
+            source,
+            "READECK_API_TOKEN_FILE",
+            "readeck.token",
+            "/etc/brina-telegram-bot/readeck.token",
+        )
+        readeck_api_token = source.get("READECK_API_TOKEN", "").strip()
+        if not readeck_api_token:
+            readeck_api_token = read_secret_file(readeck_token_path, "readeck.token", required=False)
+
+        ezbookkeeping_token_path = resolve_credential_path(
+            source,
+            "EZBOOKKEEPING_TOKEN_FILE",
+            "ezbookkeeping.token",
+            "/etc/brina-telegram-bot/ezbookkeeping.token",
+        )
+        ezbookkeeping_token = source.get("EZBOOKKEEPING_TOKEN", "").strip()
+        if not ezbookkeeping_token:
+            ezbookkeeping_token = read_secret_file(
+                ezbookkeeping_token_path, "ezbookkeeping.token", required=False
+            )
 
         return cls(
             allowed_chat_id=allowed_chat_id,
@@ -259,4 +290,7 @@ class Config:
             ),
             jellyfin_api_key=jellyfin_api_key,
             yt_proxy=yt_proxy,
+            silverbullet_space_dir=silverbullet_space_dir,
+            readeck_api_token=readeck_api_token,
+            ezbookkeeping_token=ezbookkeeping_token,
         )

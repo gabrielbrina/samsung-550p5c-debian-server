@@ -79,6 +79,16 @@ def _handle_callback(
             telegram.send_document(chat_id, target, caption=f"📰 {target.name}")
             return
 
+    if cb_data.startswith("gasto:"):
+        parts = cb_data.split(":", 2)
+        if len(parts) == 3 and parts[1] in ("ok", "no"):
+            toast, edited = handler.handle_gasto_callback(parts[1], parts[2])
+            telegram.answer_callback_query(callback_query_id, toast)
+            telegram.edit_message_text(chat_id, message_id, edited)
+            return
+        telegram.answer_callback_query(callback_query_id, "Ação inválida.")
+        return
+
     telegram.answer_callback_query(callback_query_id, "Ação não reconhecida.")
 
 

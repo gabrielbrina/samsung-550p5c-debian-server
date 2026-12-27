@@ -116,7 +116,13 @@ case "$CMD" in
 
     backup)
         assert_repo_id_match
-        stage_dir="$(mktemp -d "${TWO_CITY_WORK_DIR}/stage.XXXXXXXX")"
+        # Deterministic canonical staging path so restic parent-snapshot detection
+        # and `forget --group-by host,paths` group all snapshots consistently.
+        stage_dir="${TWO_CITY_WORK_DIR%/}/current"
+        [[ ! -L "$stage_dir" ]] || die "Staging path must not be a symlink: ${stage_dir}"
+        rm -rf -- "$stage_dir"
+        mkdir -p -- "$stage_dir"
+        chmod 700 -- "$stage_dir"
         cleanup_stage() { rm -rf -- "$stage_dir"; }
         trap cleanup_stage EXIT
 
@@ -174,6 +180,7 @@ PY
         log "Applying retention policy (daily=${KEEP_DAILY:-14}, weekly=${KEEP_WEEKLY:-8}, monthly=${KEEP_MONTHLY:-6})..."
         restic "${RESTIC_SSH_ARGS[@]}" forget \
             --tag "$TWO_CITY_TAG" \
+            --group-by host,paths \
             --keep-daily "${KEEP_DAILY:-14}" \
             --keep-weekly "${KEEP_WEEKLY:-8}" \
             --keep-monthly "${KEEP_MONTHLY:-6}" \

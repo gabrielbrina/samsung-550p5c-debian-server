@@ -99,10 +99,13 @@ case "$cmd" in
     backup)
         # Copy staged dir into mock repo store so verify can restore it
         store="${MOCK_REPO_STORE:-}"
+        src="${args[${#args[@]}-1]}"
+        if [[ -n "${MOCK_BACKUP_LOG:-}" ]]; then
+            echo "$src" >> "$MOCK_BACKUP_LOG"
+        fi
         if [[ -n "$store" ]]; then
             rm -rf "${store}/latest"
             mkdir -p "${store}/latest"
-            src="${args[${#args[@]}-1]}"
             cp -a "$src" "${store}/latest/"
         fi
         echo "snapshot saved"
@@ -124,6 +127,9 @@ case "$cmd" in
         cp -a "${store}/latest/." "$target/"
         ;;
     forget)
+        if [[ -n "${MOCK_FORGET_LOG:-}" ]]; then
+            echo "${args[*]}" >> "$MOCK_FORGET_LOG"
+        fi
         echo "forget+prune ok"
         ;;
     *)
@@ -172,15 +178,75 @@ mkdir -p "$QBT_CFG" "$QBT_BT"
 echo "[Preferences]" > "${QBT_CFG}/qBittorrent.conf"
 echo "torrent-bytes" > "${QBT_BT}/sample.torrent"
 
-# 1. stage-samsung.py positive test
+# 1. stage-samsung.py positive test (5 new apps absent -> fail-safe skip)
 STAGE_OK="${TMP}/stage-ok"
-expect_ok "stage-samsung positive" python3 "${SCRIPTS}/stage-samsung.py" \
+expect_ok "stage-samsung positive (fail-safe skip when 5 new apps absent)" python3 "${SCRIPTS}/stage-samsung.py" \
     --dest "$STAGE_OK" \
     --brinabooks-snapshots "$SNAP_ROOT" \
     --jellyfin-data "$JF_DATA" \
     --jellyfin-etc "$JF_ETC" \
     --qbt-config "$QBT_CFG" \
-    --qbt-bt-backup "$QBT_BT"
+    --qbt-bt-backup "$QBT_BT" \
+    --readeck-data "${TMP}/absent-readeck" \
+    --silverbullet-space "${TMP}/absent-sb" \
+    --ezbookkeeping-data "${TMP}/absent-ebk" \
+    --homebox-data "${TMP}/absent-hb" \
+    --changedetection-dir "${TMP}/absent-cd"
+
+# 1b. stage-samsung.py positive test with all 5 new apps populated
+RD_DIR="${TMP}/readeck-data"
+SB_DIR="${TMP}/sb-space"
+EBK_DIR="${TMP}/ebk-data"
+HB_DIR="${TMP}/hb-data"
+CD_DIR="${TMP}/cd-datastore"
+CD_UUID="11111111-2222-3333-4444-555555555555"
+
+make_sqlite "${RD_DIR}/db.sqlite3" "bookmarks"
+mkdir -p "${SB_DIR}/Inbox" "${SB_DIR}/.hidden"
+echo "# Daily Note" > "${SB_DIR}/Inbox/2026-12-27.md"
+echo "ignore" > "${SB_DIR}/Inbox/scratch.txt"
+echo "ignore" > "${SB_DIR}/.hidden/secret.md"
+make_sqlite "${EBK_DIR}/ezbookkeeping.db" "transactions"
+make_sqlite "${HB_DIR}/homebox.db" "items"
+mkdir -p "${HB_DIR}/blobs"
+echo "img-bytes" > "${HB_DIR}/blobs/photo.jpg"
+mkdir -p "${CD_DIR}/${CD_UUID}"
+echo '{"settings":{}}' > "${CD_DIR}/changedetection.json"
+echo '{"url":"https://example.com"}' > "${CD_DIR}/${CD_UUID}/watch.json"
+echo '{"title":"news"}' > "${CD_DIR}/${CD_UUID}/tag.json"
+echo "history-ignore" > "${CD_DIR}/${CD_UUID}/history.txt"
+echo "png-ignore" > "${CD_DIR}/${CD_UUID}/screenshot.png"
+
+STAGE_APPS="${TMP}/stage-apps"
+expect_ok "stage-samsung stages all 5 new apps" python3 "${SCRIPTS}/stage-samsung.py" \
+    --dest "$STAGE_APPS" \
+    --brinabooks-snapshots "$SNAP_ROOT" \
+    --jellyfin-data "$JF_DATA" \
+    --jellyfin-etc "$JF_ETC" \
+    --qbt-config "$QBT_CFG" \
+    --qbt-bt-backup "$QBT_BT" \
+    --readeck-data "$RD_DIR" \
+    --silverbullet-space "$SB_DIR" \
+    --ezbookkeeping-data "$EBK_DIR" \
+    --homebox-data "$HB_DIR" \
+    --changedetection-dir "$CD_DIR"
+
+if [[ -f "${STAGE_APPS}/readeck/db.sqlite3" \
+    && -f "${STAGE_APPS}/silverbullet/Inbox/2026-12-27.md" \
+    && ! -e "${STAGE_APPS}/silverbullet/Inbox/scratch.txt" \
+    && ! -e "${STAGE_APPS}/silverbullet/.hidden/secret.md" \
+    && -f "${STAGE_APPS}/ezbookkeeping/ezbookkeeping.db" \
+    && -f "${STAGE_APPS}/homebox/homebox.db" \
+    && -f "${STAGE_APPS}/homebox/blobs/photo.jpg" \
+    && -f "${STAGE_APPS}/changedetection/changedetection.json" \
+    && -f "${STAGE_APPS}/changedetection/${CD_UUID}/watch.json" \
+    && -f "${STAGE_APPS}/changedetection/${CD_UUID}/tag.json" \
+    && ! -e "${STAGE_APPS}/changedetection/${CD_UUID}/history.txt" \
+    && ! -e "${STAGE_APPS}/changedetection/${CD_UUID}/screenshot.png" ]]; then
+    pass "stage-samsung allowlist includes 5 apps and excludes transient files"
+else
+    fail "stage-samsung 5-app layout mismatch"
+fi
 
 # 2. Stale BrinaBooks snapshot
 STALE_ROOT="${TMP}/bb-stale"
@@ -324,11 +390,80 @@ expect_fail "status rejects wrong password" env MOCK_WRONG_PASSWORD=1 "${SCRIPTS
 # 14. Repo ID mismatch
 expect_fail "status rejects repo ID mismatch" env MOCK_REPO_ID=different-repo-id "${SCRIPTS}/two-city" status
 
-# 15. Full positive lifecycle: init -> backup -> verify -> retain
+# 15. Full positive lifecycle: init -> backup (x2 deterministic) -> verify -> retain
+BACKUP_LOG="${TMP}/backup-paths.log"
+FORGET_LOG="${TMP}/forget-args.log"
+export MOCK_BACKUP_LOG="$BACKUP_LOG"
+export MOCK_FORGET_LOG="$FORGET_LOG"
+
 expect_ok "two-city init" "${SCRIPTS}/two-city" init
-expect_ok "two-city backup" "${SCRIPTS}/two-city" backup
+expect_ok "two-city backup #1" "${SCRIPTS}/two-city" backup
+expect_ok "two-city backup #2" "${SCRIPTS}/two-city" backup
 expect_ok "two-city verify" "${SCRIPTS}/two-city" verify
 expect_ok "two-city retain after passing verify" "${SCRIPTS}/two-city" retain
+
+# 16. Regression: deterministic staging path for restic retention grouping (Bug B)
+expected_stage="${WORK_DIR}/current"
+if [[ "$(wc -l < "$BACKUP_LOG")" -eq 2 ]] \
+    && [[ "$(sed -n '1p' "$BACKUP_LOG")" == "$expected_stage" ]] \
+    && [[ "$(sed -n '2p' "$BACKUP_LOG")" == "$expected_stage" ]]; then
+    pass "two-city backup uses deterministic staging path (${expected_stage})"
+else
+    fail "two-city backup staging path not deterministic: $(tr '\n' ' ' < "$BACKUP_LOG")"
+fi
+
+if grep -qF -- "--group-by host,paths" "$FORGET_LOG"; then
+    pass "two-city retain passes --group-by host,paths"
+else
+    fail "two-city retain missing --group-by host,paths: $(cat "$FORGET_LOG")"
+fi
+
+# 17. Regression: samsung.exclude must NOT exclude staged files under /srv/dados/two-city-work (Bug A)
+expect_ok "samsung.exclude allows /srv/dados/two-city-work/current" python3 - "$EXCLUDE" <<'PY'
+import fnmatch
+from pathlib import Path
+import sys
+
+patterns = [
+    ln.strip() for ln in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+    if ln.strip() and not ln.strip().startswith("#")
+]
+
+def is_excluded(path: str) -> bool:
+    for pat in patterns:
+        if fnmatch.fnmatch(path, pat):
+            return True
+        if pat.endswith("/**") and (path == pat[:-3] or path.startswith(pat[:-2])):
+            return True
+        if not pat.startswith("*") and (path == pat or path.startswith(pat + "/")):
+            return True
+    return False
+
+must_keep = [
+    "/srv/dados/two-city-work/current",
+    "/srv/dados/two-city-work/current/SHA256SUMS",
+    "/srv/dados/two-city-work/current/brinabooks/catalog.sqlite3",
+    "/srv/dados/two-city-work/current/readeck/db.sqlite3",
+    "/srv/dados/two-city-work/current/silverbullet/Inbox/2026-12-27.md",
+    "/srv/dados/two-city-work/current/ezbookkeeping/ezbookkeeping.db",
+    "/srv/dados/two-city-work/current/homebox/homebox.db",
+    "/srv/dados/two-city-work/current/homebox/blobs/photo.jpg",
+    "/srv/dados/two-city-work/current/changedetection/changedetection.json",
+]
+must_exclude = [
+    "/srv/dados/offsite/surface",
+    "/srv/dados/backups/staging",
+    "/srv/dados/two-city-work/current/homebox/homebox.db-wal",
+    "/srv/dados/two-city-work/current/homebox/homebox.db-shm",
+]
+
+for p in must_keep:
+    if is_excluded(p):
+        raise SystemExit(f"Staged path unexpectedly excluded: {p}")
+for p in must_exclude:
+    if not is_excluded(p):
+        raise SystemExit(f"Forbidden/transient path NOT excluded: {p}")
+PY
 
 echo "Summary: ${PASS} passed, ${FAIL} failed"
 [[ "$FAIL" -eq 0 ]]

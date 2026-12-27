@@ -62,6 +62,17 @@ JELLYFIN_ETC_DIR="${JELLYFIN_ETC_DIR:-/etc/jellyfin}"
 QBT_CONFIG_DIR="${QBT_CONFIG_DIR:-/home/qbittorrent/.config/qBittorrent}"
 QBT_BT_BACKUP_DIR="${QBT_BT_BACKUP_DIR:-/home/qbittorrent/.local/share/qBittorrent/BT_backup}"
 
+# Optional bounded backup of the 5 personal apps (<= EXTRAS_MAX_MIB total).
+INCLUDE_EXTRAS_BACKUP="${INCLUDE_EXTRAS_BACKUP:-true}"
+EXTRAS_MAX_MIB="${EXTRAS_MAX_MIB:-50}"
+READECK_DATA_DIR="${READECK_DATA_DIR:-/srv/local/readeck/data}"
+SILVERBULLET_SPACE_DIR="${SILVERBULLET_SPACE_DIR:-/srv/local/silverbullet/space}"
+EZBOOKKEEPING_DATA_DIR="${EZBOOKKEEPING_DATA_DIR:-/srv/local/ezbookkeeping/data}"
+HOMEBOX_DATA_DIR="${HOMEBOX_DATA_DIR:-/srv/local/homebox/data}"
+CHANGEDETECTION_DATA_DIR="${CHANGEDETECTION_DATA_DIR:-/srv/local/changedetection/datastore}"
+BRINA_EXTRAS_ENV="${BRINA_EXTRAS_ENV:-/etc/default/brina-extras}"
+PERSONAL_UTILITIES_ENV="${PERSONAL_UTILITIES_ENV:-/etc/default/personal-utilities}"
+
 RCLONE_CONFIG="${RCLONE_CONFIG:-/root/.config/rclone/rclone.conf}"
 RCLONE_REMOTE="${RCLONE_REMOTE:-pcloud-crypt:}"
 REMOTE_PREFIX="${REMOTE_PREFIX:-samsung-server}"
@@ -101,6 +112,7 @@ validate_pos_int "MAX_PRUNE_PER_RUN" "$MAX_PRUNE_PER_RUN" 1 50
 validate_pos_int "MIN_FREE_MIB" "$MIN_FREE_MIB" 128 1048576
 validate_pos_int "SQLITE_DEADLINE_SECONDS" "$SQLITE_DEADLINE_SECONDS" 10 1800
 validate_pos_int "MAX_BRINABOOKS_SNAPSHOT_AGE_HOURS" "$MAX_BRINABOOKS_SNAPSHOT_AGE_HOURS" 1 168
+validate_pos_int "EXTRAS_MAX_MIB" "$EXTRAS_MAX_MIB" 1 1024
 
 # Scrub ALL RCLONE_* env vars so external overrides (e.g. RCLONE_CRYPT_NO_DATA_ENCRYPTION=true) cannot bypass encryption.
 for var in $(compgen -v RCLONE_ || true); do
@@ -375,6 +387,188 @@ log "Staging qBittorrent BT_backup from ${QBT_BT_BACKUP_DIR}"
 cp -a --no-dereference "$QBT_BT_BACKUP_DIR"/. "$TEMP_DIR/qbittorrent/BT_backup/"
 [[ -n "$(find "$TEMP_DIR/qbittorrent/BT_backup" -type f \( -name '*.torrent' -o -name '*.fastresume' \) -print -quit)" ]] \
     || die "Staged qBittorrent BT_backup contains no .torrent or .fastresume files."
+
+# 4b. Optional bounded staging of the 5 personal apps (<= EXTRAS_MAX_MIB MiB total).
+if [[ "${INCLUDE_EXTRAS_BACKUP,,}" == "true" ]]; then
+    log "Staging optional extras apps (cap: ${EXTRAS_MAX_MIB} MiB total)"
+    extras_root="$TEMP_DIR/extras"
+    install -d -m 700 -o root -g root "$extras_root"
+
+    # Readeck: hot SQLite backup (db.sqlite3 or *.sqlite3/*.db) + config.toml
+    if [[ -d "$READECK_DATA_DIR" && ! -L "$READECK_DATA_DIR" ]]; then
+        install -d -m 700 -o root -g root "$extras_root/readeck"
+        readeck_db_count=0
+        if [[ -f "$READECK_DATA_DIR/db.sqlite3" && ! -L "$READECK_DATA_DIR/db.sqlite3" ]]; then
+            sqlite_hot_backup "$READECK_DATA_DIR/db.sqlite3" "$extras_root/readeck/db.sqlite3" "$SQLITE_DEADLINE_SECONDS"
+            readeck_db_count=1
+        else
+            shopt -s nullglob
+            for rdb in "$READECK_DATA_DIR"/*.sqlite3 "$READECK_DATA_DIR"/*.db; do
+                [[ -f "$rdb" && ! -L "$rdb" ]] || continue
+                sqlite_hot_backup "$rdb" "$extras_root/readeck/$(basename "$rdb")" "$SQLITE_DEADLINE_SECONDS"
+                readeck_db_count=$((readeck_db_count + 1))
+            done
+            shopt -u nullglob
+        fi
+        if [[ -f "$READECK_DATA_DIR/config.toml" && ! -L "$READECK_DATA_DIR/config.toml" ]]; then
+            cp -a --no-dereference "$READECK_DATA_DIR/config.toml" "$extras_root/readeck/config.toml"
+        fi
+        log "Staged Readeck (${readeck_db_count} SQLite DB(s))."
+    else
+        log "Skipping Readeck (directory absent or symlink: ${READECK_DATA_DIR})."
+    fi
+
+    # SilverBullet: *.md files only (exclude .silverbullet.db*, Library/, caches, symlinks)
+    if [[ -d "$SILVERBULLET_SPACE_DIR" && ! -L "$SILVERBULLET_SPACE_DIR" ]]; then
+        sb_count="$(python3 - "$SILVERBULLET_SPACE_DIR" "$extras_root/silverbullet" <<'PY'
+from pathlib import Path
+import os, shutil, sys
+
+src_root = Path(sys.argv[1])
+dst_root = Path(sys.argv[2])
+excluded_dirs = {"Library", ".cache", "__pycache__"}
+copied = 0
+
+for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+    cur = Path(dirpath)
+    # Prune excluded directories and symlinks in-place.
+    dirnames[:] = [
+        d for d in sorted(dirnames)
+        if d not in excluded_dirs
+        and not d.startswith(".silverbullet")
+        and not (cur / d).is_symlink()
+    ]
+    for fname in sorted(filenames):
+        if fname.startswith(".silverbullet.db") or not fname.endswith(".md"):
+            continue
+        src = cur / fname
+        if src.is_symlink() or not src.is_file():
+            continue
+        rel = src.relative_to(src_root)
+        dst = dst_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst, follow_symlinks=False)
+        copied += 1
+
+print(copied)
+PY
+)" || die "Failed to stage SilverBullet markdown files."
+        log "Staged SilverBullet (${sb_count} markdown file(s))."
+    else
+        log "Skipping SilverBullet (directory absent or symlink: ${SILVERBULLET_SPACE_DIR})."
+    fi
+
+    # ezBookkeeping: hot SQLite backup + optional /etc/default/brina-extras
+    if [[ -d "$EZBOOKKEEPING_DATA_DIR" && ! -L "$EZBOOKKEEPING_DATA_DIR" ]]; then
+        install -d -m 700 -o root -g root "$extras_root/ezbookkeeping"
+        ez_db="$EZBOOKKEEPING_DATA_DIR/ezbookkeeping.db"
+        if [[ -f "$ez_db" && ! -L "$ez_db" ]]; then
+            sqlite_hot_backup "$ez_db" "$extras_root/ezbookkeeping/ezbookkeeping.db" "$SQLITE_DEADLINE_SECONDS"
+        fi
+        if [[ -f "$BRINA_EXTRAS_ENV" && ! -L "$BRINA_EXTRAS_ENV" ]]; then
+            cp -a --no-dereference "$BRINA_EXTRAS_ENV" "$extras_root/ezbookkeeping/brina-extras.env"
+        fi
+        log "Staged ezBookkeeping."
+    else
+        log "Skipping ezBookkeeping (directory absent or symlink: ${EZBOOKKEEPING_DATA_DIR})."
+    fi
+
+    # Homebox: hot SQLite backup (excludes data/blobs/) + optional /etc/default/personal-utilities
+    if [[ -d "$HOMEBOX_DATA_DIR" && ! -L "$HOMEBOX_DATA_DIR" ]]; then
+        install -d -m 700 -o root -g root "$extras_root/homebox"
+        hb_db="$HOMEBOX_DATA_DIR/homebox.db"
+        if [[ -f "$hb_db" && ! -L "$hb_db" ]]; then
+            sqlite_hot_backup "$hb_db" "$extras_root/homebox/homebox.db" "$SQLITE_DEADLINE_SECONDS"
+        fi
+        if [[ -f "$PERSONAL_UTILITIES_ENV" && ! -L "$PERSONAL_UTILITIES_ENV" ]]; then
+            cp -a --no-dereference "$PERSONAL_UTILITIES_ENV" "$extras_root/homebox/personal-utilities.env"
+        fi
+        log "Staged Homebox (excluding data/blobs/)."
+    else
+        log "Skipping Homebox (directory absent or symlink: ${HOMEBOX_DATA_DIR})."
+    fi
+
+    # ChangeDetection: validated JSON allowlist ONLY (no history/png/br/gz)
+    if [[ -d "$CHANGEDETECTION_DATA_DIR" && ! -L "$CHANGEDETECTION_DATA_DIR" ]]; then
+        cd_count="$(python3 - "$CHANGEDETECTION_DATA_DIR" "$extras_root/changedetection" <<'PY'
+from pathlib import Path
+import json, sys, uuid
+
+src_root = Path(sys.argv[1])
+dst_root = Path(sys.argv[2])
+allowed_root = ("url-watches.json", "changedetection.json")
+allowed_uuid_files = ("watch.json", "tag.json")
+
+def is_valid_uuid(name: str) -> bool:
+    try:
+        return str(uuid.UUID(name)) == name.lower()
+    except ValueError:
+        return False
+
+def read_valid_json(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f"ChangeDetection allowlisted file is symlink or non-regular: {path}")
+    raw = path.read_bytes()
+    json.loads(raw.decode("utf-8"))
+    return raw
+
+copied = 0
+for fname in allowed_root:
+    cand = src_root / fname
+    if cand.exists() or cand.is_symlink():
+        raw = read_valid_json(cand)
+        dst = dst_root / fname
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(raw)
+        copied += 1
+
+for entry in sorted(src_root.iterdir(), key=lambda p: p.name):
+    if entry.is_symlink():
+        if is_valid_uuid(entry.name):
+            raise SystemExit(f"Symlinked ChangeDetection UUID dir rejected: {entry}")
+        continue
+    if not entry.is_dir() or not is_valid_uuid(entry.name):
+        continue
+    for fname in allowed_uuid_files:
+        cand = entry / fname
+        if cand.exists() or cand.is_symlink():
+            raw = read_valid_json(cand)
+            dst = dst_root / entry.name / fname
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(raw)
+            copied += 1
+
+print(copied)
+PY
+)" || die "Failed to stage ChangeDetection JSON allowlist."
+        log "Staged ChangeDetection (${cd_count} validated JSON file(s))."
+    else
+        log "Skipping ChangeDetection (directory absent or symlink: ${CHANGEDETECTION_DATA_DIR})."
+    fi
+
+    # Remove extras dir if none of the optional apps existed yet.
+    if [[ -z "$(find "$extras_root" -type f -print -quit)" ]]; then
+        rm -rf -- "$extras_root"
+        log "No extras app data present yet; skipped empty extras directory."
+    else
+        extras_bytes="$(python3 - "$extras_root" "$EXTRAS_MAX_MIB" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+max_mib = int(sys.argv[2])
+cap_bytes = max_mib * 1024 * 1024
+total = sum(p.stat().st_size for p in root.rglob("*") if p.is_file() and not p.is_symlink())
+if total > cap_bytes:
+    raise SystemExit(
+        f"Extras staging size ({total} bytes) exceeds EXTRAS_MAX_MIB={max_mib} ({cap_bytes} bytes)."
+    )
+print(total)
+PY
+)" || die "Extras backup exceeded ${EXTRAS_MAX_MIB} MiB cap."
+        log "Extras staging total size: ${extras_bytes} bytes (cap: ${EXTRAS_MAX_MIB} MiB)."
+    fi
+fi
 
 # Reject any symlinks inside the staged tree before hashing/uploading.
 if find "$TEMP_DIR" -type l -print -quit | grep -q .; then
