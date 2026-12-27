@@ -120,9 +120,9 @@ services:
     environment:
       - TZ=${TZ:-America/Sao_Paulo}
     tmpfs:
-      - /tmp:size=32m,noexec,nosuid,nodev
-      - /var/cache/nginx:size=32m,noexec,nosuid,nodev
-      - /var/run:size=8m,noexec,nosuid,nodev
+      - /tmp:size=32m,noexec,nosuid,nodev,uid=101,gid=101,mode=0755
+      - /var/cache/nginx:size=32m,noexec,nosuid,nodev,uid=101,gid=101,mode=0755
+      - /var/run:size=8m,noexec,nosuid,nodev,uid=101,gid=101,mode=0755
     mem_limit: 96m
     cpus: 0.25
     pids_limit: 64
