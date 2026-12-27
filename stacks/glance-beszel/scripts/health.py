@@ -26,7 +26,7 @@ DEFAULT_OUTPUT = "/run/brina-health/public/status.json"
 DEFAULT_CACHE = "/var/lib/brina-health/smart-cache.json"
 DEFAULT_EXPECTED_UUID = "4c9f6700-0ed0-4580-8e8d-cb0e5c272ba7"
 
-RUN_ID_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}$")
+RUN_ID_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|\d{8})-\d{6}$")
 JOURNAL_COMPLETE_RE = re.compile(r"Backup complete and verified:\s*(\d{4}-\d{2}-\d{2}-\d{6})")
 
 
