@@ -46,7 +46,6 @@ services:
     <<: *common-hardening
     image: ${COPYPARTY_IMAGE:-copyparty/min:latest}
     container_name: brina-copyparty
-    command: ["-c", "/cfg/copyparty.conf"]
     ports:
       - "127.0.0.1:3923:3923"
     environment:
@@ -123,6 +122,7 @@ services:
       - /tmp:size=32m,noexec,nosuid,nodev,uid=101,gid=101,mode=0755
       - /var/cache/nginx:size=32m,noexec,nosuid,nodev,uid=101,gid=101,mode=0755
       - /var/run:size=8m,noexec,nosuid,nodev,uid=101,gid=101,mode=0755
+      - /etc/nginx/tmp:size=8m,noexec,nosuid,nodev,uid=101,gid=101,mode=0755
     mem_limit: 96m
     cpus: 0.25
     pids_limit: 64
