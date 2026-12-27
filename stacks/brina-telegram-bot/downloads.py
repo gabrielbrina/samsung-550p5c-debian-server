@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Callable
@@ -31,8 +33,11 @@ DEFAULT_TDL_BIN = Path("/usr/local/bin/tdl")
 DEFAULT_TDL_STORAGE_PATH = Path("/var/lib/brina-telegram-bot/tdl")
 CURSOS_SUBDIR = "midia/cursos"
 TDL_DOWNLOAD_TIMEOUT_SECONDS = 3600
+TDL_TOPIC_EXPORT_TIMEOUT_SECONDS = 300
+TDL_TOPIC_DOWNLOAD_TIMEOUT_SECONDS = 6 * 3600
 TDL_ALLOWED_HOSTS = frozenset({"t.me", "www.t.me"})
 _TG_PRIVATE_PATH_RE = re.compile(r"^/c/([0-9]+)/([0-9]+)(?:/([0-9]+))?/?$")
+_TG_PRIVATE_TOPIC_PATH_RE = re.compile(r"^/c/([0-9]+)/([0-9]+)/?$")
 _TG_PUBLIC_PATH_RE = re.compile(r"^/([A-Za-z][A-Za-z0-9_]{3,31})/([0-9]+)/?$")
 _TG_RESERVED_PATHS = frozenset(
     {
@@ -404,6 +409,18 @@ def extract_telegram_urls(text: str) -> list[str]:
     return result
 
 
+def parse_telegram_private_link(raw_url: str) -> tuple[str, str] | None:
+    """Extract (chat_id, msg_id) from a 2-segment https://t.me/c/<chat_id>/<msg_id> link."""
+    validated = validate_telegram_url(raw_url)
+    if validated is None:
+        return None
+    parts = urlsplit(validated)
+    match = _TG_PRIVATE_TOPIC_PATH_RE.fullmatch(parts.path)
+    if not match:
+        return None
+    return (match.group(1), match.group(2))
+
+
 def parse_course_command(arg: str) -> tuple[str | None, str]:
     """Split `/curso <Nome>` argument into (course_name, remaining_text_with_links).
 
@@ -581,10 +598,65 @@ def build_tdl_argv(
     ]
 
 
+def build_tdl_export_argv(
+    tdl_bin: Path,
+    chat_id: str,
+    reply_id: str,
+    output_file: Path,
+    *,
+    storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
+) -> list[str]:
+    """Build a shell=False argv for tdl chat export on a forum topic reply ID."""
+    return [
+        str(tdl_bin),
+        "--storage",
+        f"type=file,path={storage_path}",
+        "chat",
+        "export",
+        "-c",
+        chat_id,
+        "--reply",
+        reply_id,
+        "-o",
+        str(output_file),
+    ]
+
+
+def build_tdl_file_argv(
+    tdl_bin: Path,
+    export_file: Path,
+    dest: Path,
+    *,
+    storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
+) -> list[str]:
+    """Build a shell=False argv for tdl dl from an exported JSON message list."""
+    return [
+        str(tdl_bin),
+        "--storage",
+        f"type=file,path={storage_path}",
+        "dl",
+        "-f",
+        str(export_file),
+        "-d",
+        str(dest),
+        "--threads",
+        "2",
+        "--limit",
+        "1",
+        "--continue",
+        "--skip-same",
+    ]
+
+
 def is_tdl_session_error(message: str) -> bool:
     """Detect missing/expired tdl login session errors."""
     lower = message.lower()
     return any(marker in lower for marker in _TDL_NOT_LOGGED_IN_MARKERS)
+
+
+def is_tdl_invalid_message_error(message: str) -> bool:
+    """Detect tdl errors caused by passing a forum topic ID to `tdl dl -u`."""
+    return "invalid message" in message.lower()
 
 
 def _format_size(num_bytes: int) -> str:
@@ -967,78 +1039,6 @@ def download_x_video(
     return _collect_ytdlp_files(stdout, dest)
 
 
-def _snapshot_dir_files(dest: Path) -> dict[Path, tuple[int, int]]:
-    snap: dict[Path, tuple[int, int]] = {}
-    try:
-        for entry in dest.iterdir():
-            if entry.is_file():
-                st = entry.stat()
-                snap[entry] = (st.st_size, st.st_mtime_ns)
-    except OSError:
-        pass
-    return snap
-
-
-def download_telegram_via_tdl(
-    url: str,
-    dest: Path,
-    *,
-    tdl_bin: Path = DEFAULT_TDL_BIN,
-    storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
-    timeout: int = TDL_DOWNLOAD_TIMEOUT_SECONDS,
-    cancel_event: threading.Event | None = None,
-    on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
-) -> list[Path]:
-    """Download a Telegram message/media via tdl (shell=False, conservative concurrency)."""
-    if not tdl_bin.is_file():
-        raise DownloadError(f"Utilitário tdl não encontrado em {tdl_bin}.")
-    if not storage_path.exists():
-        raise DownloadError(
-            "Sessão do tdl não configurada ainda.\n"
-            f"Faça login no servidor gravando a sessão em {storage_path} "
-            f"(ex: tdl --storage type=file,path={storage_path} login)."
-        )
-    _make_dir(dest)
-    before = _snapshot_dir_files(dest)
-    argv = build_tdl_argv(tdl_bin, url, dest, storage_path=storage_path)
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "HOME": "/tmp",
-        "XDG_CACHE_HOME": "/tmp/tdl-cache",
-        "LANG": "C.UTF-8",
-    }
-    rc, stdout, stderr = _run_cancellable_subprocess(
-        argv,
-        env=env,
-        timeout=timeout,
-        cancel_event=cancel_event,
-        on_proc=on_proc,
-    )
-    if rc != 0:
-        tail = (stderr or stdout).strip()[-1000:]
-        if is_tdl_session_error(tail):
-            raise DownloadError(
-                "Sessão do tdl ausente ou expirada.\n"
-                f"Reautentique no servidor em {storage_path}:\n"
-                f"tdl --storage type=file,path={storage_path} login"
-            )
-        raise DownloadError(tail or f"tdl saiu com código {rc}")
-
-    changed: list[Path] = []
-    try:
-        for entry in sorted(dest.iterdir()):
-            if not entry.is_file():
-                continue
-            st = entry.stat()
-            prev = before.get(entry)
-            if prev is None or prev != (st.st_size, st.st_mtime_ns):
-                _set_media_permissions(entry)
-                changed.append(entry)
-    except OSError:
-        pass
-    return changed
-
-
 def download_yt_video(
     url: str,
     dest: Path,
@@ -1094,6 +1094,31 @@ def _snapshot_dir_files(dest: Path) -> dict[Path, tuple[int, int]]:
     return snap
 
 
+def _collect_changed_files(dest: Path, before: dict[Path, tuple[int, int]]) -> list[Path]:
+    changed: list[Path] = []
+    try:
+        for entry in sorted(dest.iterdir()):
+            if not entry.is_file():
+                continue
+            st = entry.stat()
+            prev = before.get(entry)
+            if prev is None or prev != (st.st_size, st.st_mtime_ns):
+                _set_media_permissions(entry)
+                changed.append(entry)
+    except OSError:
+        pass
+    return changed
+
+
+def _raise_if_tdl_session_error(tail: str, storage_path: Path) -> None:
+    if is_tdl_session_error(tail):
+        raise DownloadError(
+            "Sessão do tdl ausente ou expirada.\n"
+            f"Reautentique no servidor em {storage_path}:\n"
+            f"tdl --storage type=file,path={storage_path} login"
+        )
+
+
 def download_telegram_via_tdl(
     url: str,
     dest: Path,
@@ -1101,10 +1126,12 @@ def download_telegram_via_tdl(
     tdl_bin: Path = DEFAULT_TDL_BIN,
     storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
     timeout: int = TDL_DOWNLOAD_TIMEOUT_SECONDS,
+    export_timeout: int = TDL_TOPIC_EXPORT_TIMEOUT_SECONDS,
+    topic_timeout: int = TDL_TOPIC_DOWNLOAD_TIMEOUT_SECONDS,
     cancel_event: threading.Event | None = None,
     on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> list[Path]:
-    """Download a Telegram message/media via tdl (shell=False, conservative concurrency)."""
+    """Download a Telegram message/media or forum topic via tdl (shell=False)."""
     if not tdl_bin.is_file():
         raise DownloadError(f"Utilitário tdl não encontrado em {tdl_bin}.")
     if not storage_path.exists():
@@ -1131,27 +1158,70 @@ def download_telegram_via_tdl(
     )
     if rc != 0:
         tail = (stderr or stdout).strip()[-1000:]
-        if is_tdl_session_error(tail):
-            raise DownloadError(
-                "Sessão do tdl ausente ou expirada.\n"
-                f"Reautentique no servidor em {storage_path}:\n"
-                f"tdl --storage type=file,path={storage_path} login"
+        _raise_if_tdl_session_error(tail, storage_path)
+        topic_pair = parse_telegram_private_link(url)
+        if is_tdl_invalid_message_error(tail) and topic_pair is not None:
+            chat_id, msg_id = topic_pair
+            logging.info(
+                "tdl dl -u failed with invalid message for %s/%s; falling back to forum topic export",
+                chat_id,
+                msg_id,
             )
-        raise DownloadError(tail or f"tdl saiu com código {rc}")
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(prefix="tdl-topic-", suffix=".json", delete=False) as tmp_fh:
+                    tmp_path = Path(tmp_fh.name)
+                export_argv = build_tdl_export_argv(
+                    tdl_bin,
+                    chat_id,
+                    msg_id,
+                    tmp_path,
+                    storage_path=storage_path,
+                )
+                exp_rc, exp_out, exp_err = _run_cancellable_subprocess(
+                    export_argv,
+                    env=env,
+                    timeout=export_timeout,
+                    cancel_event=cancel_event,
+                    on_proc=on_proc,
+                )
+                if exp_rc != 0:
+                    exp_tail = (exp_err or exp_out).strip()[-1000:]
+                    _raise_if_tdl_session_error(exp_tail, storage_path)
+                    raise DownloadError(exp_tail or f"tdl chat export saiu com código {exp_rc}")
+                try:
+                    payload = json.loads(tmp_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise DownloadError(f"Falha ao ler JSON exportado do tópico {msg_id}: {exc}") from None
+                messages = payload.get("messages") if isinstance(payload, dict) else None
+                if not isinstance(messages, list) or len(messages) == 0:
+                    raise DownloadError(
+                        f"Nenhum arquivo baixável encontrado na mensagem/tópico {msg_id}."
+                    )
+                file_argv = build_tdl_file_argv(
+                    tdl_bin,
+                    tmp_path,
+                    dest,
+                    storage_path=storage_path,
+                )
+                dl_rc, dl_out, dl_err = _run_cancellable_subprocess(
+                    file_argv,
+                    env=env,
+                    timeout=topic_timeout,
+                    cancel_event=cancel_event,
+                    on_proc=on_proc,
+                )
+                if dl_rc != 0:
+                    dl_tail = (dl_err or dl_out).strip()[-1000:]
+                    _raise_if_tdl_session_error(dl_tail, storage_path)
+                    raise DownloadError(dl_tail or f"tdl saiu com código {dl_rc}")
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+        else:
+            raise DownloadError(tail or f"tdl saiu com código {rc}")
 
-    changed: list[Path] = []
-    try:
-        for entry in sorted(dest.iterdir()):
-            if not entry.is_file():
-                continue
-            st = entry.stat()
-            prev = before.get(entry)
-            if prev is None or prev != (st.st_size, st.st_mtime_ns):
-                _set_media_permissions(entry)
-                changed.append(entry)
-    except OSError:
-        pass
-    return changed
+    return _collect_changed_files(dest, before)
 
 
 class DownloadInbox:
@@ -1521,9 +1591,10 @@ class DownloadInbox:
                     on_proc=self._set_active_proc,
                 )
                 cp_dir = build_copyparty_url(dest, data_mount=self._data_mount)
+                cp_dir_display = f"{cp_dir.rstrip('/')}/" if cp_dir else None
                 if not files:
                     self._state.update_download_job(job_id, status="done", result="concluído (sem novos arquivos)")
-                    cp_line = f"\nPasta (Tailscale): {cp_dir}" if cp_dir else ""
+                    cp_line = f"\nPasta (Tailscale): {cp_dir_display}" if cp_dir_display else ""
                     _report(
                         f"✅ #{job_id} Telegram (tdl) concluído em {dest} (nenhum arquivo novo ou já existente).{cp_line}",
                         active=False,
@@ -1539,11 +1610,13 @@ class DownloadInbox:
                     summary_lines.append(entry)
                 self._state.update_download_job(job_id, status="done", result=f"{len(files)} arquivo(s)")
                 extra = f"\n… e mais {len(files) - 10} arquivo(s)." if len(files) > 10 else ""
+                cp_line = f"\nPasta (Tailscale): {cp_dir_display}" if cp_dir_display else ""
                 _report(
                     f"✅ #{job_id} Telegram (tdl) concluído ({len(files)} arquivo(s))!\n"
                     + "\n".join(summary_lines)
                     + extra
-                    + f"\nSalvo em {dest}",
+                    + f"\nSalvo em {dest}"
+                    + cp_line,
                     active=False,
                 )
             else:

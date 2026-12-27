@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from downloads import (
     DEFAULT_TDL_BIN,
@@ -12,11 +14,14 @@ from downloads import (
     DownloadError,
     DownloadInbox,
     MAX_QUEUED_JOBS,
+    TDL_TOPIC_DOWNLOAD_TIMEOUT_SECONDS,
     X_VIDEO_FORMAT,
     YT_VIDEO_FORMAT,
     build_copyparty_url,
     build_gdown_argv,
     build_tdl_argv,
+    build_tdl_export_argv,
+    build_tdl_file_argv,
     build_yt_ytdlp_argv,
     build_ytdlp_argv,
     download_telegram_via_tdl,
@@ -27,9 +32,11 @@ from downloads import (
     extract_yt_urls,
     is_geo_block_error,
     is_gofile_download_url,
+    is_tdl_invalid_message_error,
     is_tdl_session_error,
     parse_course_command,
     parse_download_requests,
+    parse_telegram_private_link,
     resolve_course_destination,
     resolve_destination,
     sanitize_course_name,
@@ -423,6 +430,159 @@ class TestDownloads(unittest.TestCase):
                     storage_path=missing_storage,
                 )
             self.assertIn("Sessão do tdl não configurada", str(ctx.exception))
+
+    def test_parse_telegram_private_link_and_topic_argv(self) -> None:
+        self.assertEqual(
+            parse_telegram_private_link("https://t.me/c/2453023315/10333"),
+            ("2453023315", "10333"),
+        )
+        self.assertEqual(
+            parse_telegram_private_link("https://t.me/c/2453023315/10333?single"),
+            ("2453023315", "10333"),
+        )
+        # 3-segment message-in-topic links and public links are not 2-segment /c/<chat>/<msg> links
+        self.assertIsNone(parse_telegram_private_link("https://t.me/c/2453023315/10333/10340"))
+        self.assertIsNone(parse_telegram_private_link("https://t.me/curso_publico/7"))
+        self.assertIsNone(parse_telegram_private_link("https://evil.example/c/123/4"))
+
+        self.assertTrue(is_tdl_invalid_message_error("Error: invalid message 10333"))
+        self.assertFalse(is_tdl_invalid_message_error("connection reset"))
+
+        export_file = Path("/tmp/tdl-topic-test.json")
+        dest = Path("/srv/dados/midia/cursos/Python")
+        self.assertEqual(
+            build_tdl_export_argv(
+                DEFAULT_TDL_BIN,
+                "2453023315",
+                "10333",
+                export_file,
+                storage_path=DEFAULT_TDL_STORAGE_PATH,
+            ),
+            [
+                "/usr/local/bin/tdl",
+                "--storage",
+                "type=file,path=/var/lib/brina-telegram-bot/tdl",
+                "chat",
+                "export",
+                "-c",
+                "2453023315",
+                "--reply",
+                "10333",
+                "-o",
+                "/tmp/tdl-topic-test.json",
+            ],
+        )
+        self.assertEqual(
+            build_tdl_file_argv(
+                DEFAULT_TDL_BIN,
+                export_file,
+                dest,
+                storage_path=DEFAULT_TDL_STORAGE_PATH,
+            ),
+            [
+                "/usr/local/bin/tdl",
+                "--storage",
+                "type=file,path=/var/lib/brina-telegram-bot/tdl",
+                "dl",
+                "-f",
+                "/tmp/tdl-topic-test.json",
+                "-d",
+                "/srv/dados/midia/cursos/Python",
+                "--threads",
+                "2",
+                "--limit",
+                "1",
+                "--continue",
+                "--skip-same",
+            ],
+        )
+
+    def test_download_telegram_topic_fallback_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "tdl"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_storage = root / "tdl-session"
+            fake_storage.mkdir()
+            dest = root / "cursos" / "MeuCurso"
+            calls: list[tuple[list[str], int]] = []
+            exported_paths: list[Path] = []
+
+            def fake_run(argv: list[str], *, env: dict[str, str], timeout: int, cancel_event=None, on_proc=None):
+                calls.append((argv, timeout))
+                if "dl" in argv and "-u" in argv:
+                    return (1, "", "Error: invalid message 10333")
+                if "chat" in argv and "export" in argv:
+                    out_path = Path(argv[argv.index("-o") + 1])
+                    exported_paths.append(out_path)
+                    out_path.write_text(json.dumps({"id": 2453023315, "messages": [{"id": 10334}]}), encoding="utf-8")
+                    return (0, "", "")
+                if "dl" in argv and "-f" in argv:
+                    (dest / "Aula 01.mp4").write_bytes(b"video-bytes")
+                    return (0, "", "")
+                raise AssertionError(f"Unexpected argv: {argv}")
+
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_run):
+                files = download_telegram_via_tdl(
+                    "https://t.me/c/2453023315/10333",
+                    dest,
+                    tdl_bin=fake_bin,
+                    storage_path=fake_storage,
+                )
+
+            self.assertEqual([p.name for p in files], ["Aula 01.mp4"])
+            self.assertEqual(len(calls), 3)
+            # 1st call: tdl dl -u
+            self.assertIn("-u", calls[0][0])
+            # 2nd call: tdl chat export -c 2453023315 --reply 10333 -o <tmp>
+            self.assertIn("export", calls[1][0])
+            self.assertIn("-c", calls[1][0])
+            self.assertIn("2453023315", calls[1][0])
+            self.assertIn("--reply", calls[1][0])
+            self.assertIn("10333", calls[1][0])
+            # 3rd call: tdl dl -f <tmp> -d <dest> with generous 6h timeout
+            self.assertIn("-f", calls[2][0])
+            self.assertEqual(calls[2][1], TDL_TOPIC_DOWNLOAD_TIMEOUT_SECONDS)
+            # Temp export file must be cleaned up
+            self.assertEqual(len(exported_paths), 1)
+            self.assertFalse(exported_paths[0].exists())
+
+    def test_download_telegram_topic_fallback_empty_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "tdl"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_storage = root / "tdl-session"
+            fake_storage.mkdir()
+            dest = root / "cursos" / "Vazio"
+            exported_paths: list[Path] = []
+            calls: list[list[str]] = []
+
+            def fake_run(argv: list[str], *, env: dict[str, str], timeout: int, cancel_event=None, on_proc=None):
+                calls.append(argv)
+                if "dl" in argv and "-u" in argv:
+                    return (1, "", "Error: invalid message 10333")
+                if "chat" in argv and "export" in argv:
+                    out_path = Path(argv[argv.index("-o") + 1])
+                    exported_paths.append(out_path)
+                    out_path.write_text(json.dumps({"id": 2453023315, "messages": []}), encoding="utf-8")
+                    return (0, "", "")
+                raise AssertionError(f"Unexpected argv: {argv}")
+
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_run):
+                with self.assertRaises(DownloadError) as ctx:
+                    download_telegram_via_tdl(
+                        "https://t.me/c/2453023315/10333",
+                        dest,
+                        tdl_bin=fake_bin,
+                        storage_path=fake_storage,
+                    )
+
+            self.assertIn("10333", str(ctx.exception))
+            self.assertIn("Nenhum arquivo", str(ctx.exception))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(exported_paths), 1)
+            self.assertFalse(exported_paths[0].exists())
 
     def test_batch_telegram_queue_limit_and_active_course(self) -> None:
         self.assertEqual(MAX_QUEUED_JOBS, 50)
