@@ -18,7 +18,7 @@
             - title: Monitoramento
               links:
                 - title: Beszel Hub
-                  url: https://${TS_FQDN}:8490
+                  url: https://health.home.gabrielbrina.com.br
                   description: Métricas do host samsung-server (Tailscale HTTPS)
 
     - size: full
@@ -29,11 +29,11 @@
             - title: Leitura e Mídia
               links:
                 - title: BrinaBooks
-                  url: https://${TS_FQDN}:8787
+                  url: https://books.home.gabrielbrina.com.br
                 - title: BookOrbit
-                  url: https://${TS_FQDN}:8788
+                  url: https://read.home.gabrielbrina.com.br
                 - title: Jellyfin
-                  url: https://${TS_FQDN}:8096
+                  url: https://flix.home.gabrielbrina.com.br
 
         - type: bookmarks
           title: Infraestrutura
@@ -41,21 +41,21 @@
             - title: Serviços
               links:
                 - title: qBittorrent
-                  url: https://${TS_FQDN}:8080
+                  url: https://torrents.home.gabrielbrina.com.br
+                - title: ChangeDetection.io
+                  url: https://watch.home.gabrielbrina.com.br
+                - title: Homebox
+                  url: https://box.home.gabrielbrina.com.br
                 - title: Samsung Server
-                  url: https://${TS_FQDN}:443
+                  url: https://home.gabrielbrina.com.br
                 - title: Surface Pro 4
                   url: https://surface-pro-4.example.ts.net
 
-        # Futuro (descomentar quando os serviços da Fase 4 / Audiobookshelf subirem):
+        # Futuro (descomentar quando Audiobookshelf subir):
         # - type: bookmarks
         #   title: Futuro
         #   groups:
         #     - title: Planejados
         #       links:
-        #         - title: ChangeDetection.io
-        #           url: https://${TS_FQDN}:8450
-        #         - title: Homebox
-        #           url: https://${TS_FQDN}:8451
         #         - title: Audiobookshelf
-        #           url: https://${TS_FQDN}:8478
+        #           url: https://audio.home.gabrielbrina.com.br

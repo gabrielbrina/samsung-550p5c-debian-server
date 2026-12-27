@@ -6,50 +6,50 @@
 	admin off
 }
 
-*.casa.gabrielbrina.com.br {
-	bind 100.122.79.119
+home.gabrielbrina.com.br, *.home.gabrielbrina.com.br {
+	bind 100.90.66.39
 
 	tls {
 		dns cloudflare {env.CF_API_TOKEN}
 		resolvers 1.1.1.1 1.0.0.1
 	}
 
-	@home host home.casa.gabrielbrina.com.br
+	@home host home.gabrielbrina.com.br
 	handle @home {
 		reverse_proxy 127.0.0.1:8181
 	}
 
-	@saude host saude.casa.gabrielbrina.com.br
-	handle @saude {
+	@health host health.home.gabrielbrina.com.br
+	handle @health {
 		reverse_proxy 127.0.0.1:8090
 	}
 
-	@radar host radar.casa.gabrielbrina.com.br
-	handle @radar {
+	@watch host watch.home.gabrielbrina.com.br
+	handle @watch {
 		reverse_proxy 127.0.0.1:5000
 	}
 
-	@inv host inv.casa.gabrielbrina.com.br
-	handle @inv {
+	@box host box.home.gabrielbrina.com.br
+	handle @box {
 		reverse_proxy 127.0.0.1:7745
 	}
 
-	@livros host livros.casa.gabrielbrina.com.br
-	handle @livros {
-		reverse_proxy 100.122.79.119:8787
+	@books host books.home.gabrielbrina.com.br
+	handle @books {
+		reverse_proxy 100.90.66.39:8787
 	}
 
-	@ler host ler.casa.gabrielbrina.com.br
-	handle @ler {
-		reverse_proxy 100.122.79.119:8788
+	@read host read.home.gabrielbrina.com.br
+	handle @read {
+		reverse_proxy 100.90.66.39:8788
 	}
 
-	@flix host flix.casa.gabrielbrina.com.br
+	@flix host flix.home.gabrielbrina.com.br
 	handle @flix {
 		reverse_proxy 127.0.0.1:8096
 	}
 
-	@torrents host torrents.casa.gabrielbrina.com.br
+	@torrents host torrents.home.gabrielbrina.com.br
 	handle @torrents {
 		reverse_proxy 127.0.0.1:8080
 	}

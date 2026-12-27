@@ -1,37 +1,35 @@
 # 13 — Domínio Privado HTTPS com Caddy + Cloudflare DNS-01
 
-URLs HTTPS amigáveis em `*.casa.gabrielbrina.com.br` terminadas **exclusivamente no IP Tailscale** (`100.122.79.119:443`), com certificado wildcard via **Cloudflare DNS-01**, **sem porta 80** e **sem exposição na WAN**.
+URLs HTTPS amigáveis em `home.gabrielbrina.com.br` e `*.home.gabrielbrina.com.br` terminadas **exclusivamente no IP Tailscale** (`100.90.66.39:443`), com certificado wildcard via **Cloudflare DNS-01**, **sem porta 80** e **sem exposição na WAN**.
 
 ## Rotas configuradas
 
 | URL privada | Upstream no `samsung-server` | Serviço |
 | --- | --- | --- |
-| `https://home.casa.gabrielbrina.com.br` | `127.0.0.1:8181` | Glance (BRINA Home) |
-| `https://saude.casa.gabrielbrina.com.br` | `127.0.0.1:8090` | Beszel Hub |
-| `https://radar.casa.gabrielbrina.com.br` | `127.0.0.1:5000` | ChangeDetection.io |
-| `https://inv.casa.gabrielbrina.com.br` | `127.0.0.1:7745` | Homebox |
-| `https://livros.casa.gabrielbrina.com.br` | `100.122.79.119:8787` | BrinaBooks |
-| `https://ler.casa.gabrielbrina.com.br` | `100.122.79.119:8788` | BookOrbit |
-| `https://flix.casa.gabrielbrina.com.br` | `127.0.0.1:8096` | Jellyfin (BRINAFLIX) |
-| `https://torrents.casa.gabrielbrina.com.br` | `127.0.0.1:8080` | qBittorrent |
+| `https://home.gabrielbrina.com.br` | `127.0.0.1:8181` | Glance (BRINA Home) |
+| `https://health.home.gabrielbrina.com.br` | `127.0.0.1:8090` | Beszel Hub |
+| `https://watch.home.gabrielbrina.com.br` | `127.0.0.1:5000` | ChangeDetection.io |
+| `https://box.home.gabrielbrina.com.br` | `127.0.0.1:7745` | Homebox |
+| `https://books.home.gabrielbrina.com.br` | `100.90.66.39:8787` | BrinaBooks |
+| `https://read.home.gabrielbrina.com.br` | `100.90.66.39:8788` | BookOrbit |
+| `https://flix.home.gabrielbrina.com.br` | `127.0.0.1:8096` | Jellyfin (BRINAFLIX) |
+| `https://torrents.home.gabrielbrina.com.br` | `127.0.0.1:8080` | qBittorrent |
 
 Qualquer outro subdomínio responde `404`.
 
 ## Arquivos da stack
 
 - `stacks/caddy-private/Dockerfile` — build multi-stage oficial (`caddy:2.9-builder` + `xcaddy` com `github.com/caddy-dns/cloudflare` -> `caddy:2.9-alpine`).
-- `stacks/caddy-private/Caddyfile` — `auto_https disable_redirects`, `admin off`, `bind 100.122.79.119` e bloco wildcard único.
+- `stacks/caddy-private/Caddyfile` — `auto_https disable_redirects`, `admin off`, `bind 100.90.66.39` e bloco wildcard único.
 - `stacks/caddy-private/docker-compose.yml` — `restart: "no"`, `network_mode: host`, `read_only: true`, `cap_drop: [ALL]`, `cap_add: [NET_BIND_SERVICE]`, `no-new-privileges:true`, limites `128m` / `0.50` CPU / `64` PIDs.
 - `stacks/caddy-private/.env.example` — modelo para `/etc/default/caddy-private` (`0600`).
 - `stacks/caddy-private/systemd/caddy-private.service` — unidade systemd em primeiro plano após `docker.service` e `tailscaled.service`.
 
 ## Pré-requisitos no Cloudflare
 
-1. **Registro DNS wildcard (somente DNS / nuvem cinza):**
-   - Tipo: `A`
-   - Nome: `*.casa`
-   - Conteúdo: `100.122.79.119`
-   - Proxy status: **DNS only** (nunca proxied)
+1. **Registros DNS (somente DNS / nuvem cinza):**
+   - Tipo: `A`, Nome: `home`, Conteúdo: `100.90.66.39`, Proxy status: **DNS only** (nunca proxied)
+   - Tipo: `A`, Nome: `*.home`, Conteúdo: `100.90.66.39`, Proxy status: **DNS only** (nunca proxied)
 2. **Token de API com escopo mínimo:**
    - Permissão: `Zone -> DNS -> Edit`
    - Recurso: apenas a zona `gabrielbrina.com.br`
@@ -42,7 +40,7 @@ Qualquer outro subdomínio responde `404`.
    ```bash
    sudo tailscale serve --bg --https=443 off
    ```
-   Sem isso, o Caddy não consegue fazer bind em `100.122.79.119:443`.
+   Sem isso, o Caddy não consegue fazer bind em `100.90.66.39:443`.
 
 2. **Preparar diretórios e copiar a stack:**
    ```bash
@@ -76,9 +74,9 @@ Qualquer outro subdomínio responde `404`.
 
 6. **Validar do seu cliente na tailnet:**
    ```bash
-   sudo ss -tlnp | grep -E ':(80|443)\b'   # deve mostrar apenas 100.122.79.119:443 (sem porta 80)
-   curl -I https://home.casa.gabrielbrina.com.br
-   curl -I https://inexistente.casa.gabrielbrina.com.br   # deve retornar 404
+   sudo ss -tlnp | grep -E ':(80|443)\b'   # deve mostrar apenas 100.90.66.39:443 (sem porta 80)
+   curl -I https://home.gabrielbrina.com.br
+   curl -I https://nonexistent.home.gabrielbrina.com.br   # deve retornar 404
    ```
 
 ## Rollback
