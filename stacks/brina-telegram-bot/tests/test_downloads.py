@@ -29,9 +29,13 @@ from downloads import (
     build_tdl_export_argv,
     build_tdl_file_argv,
     build_tdl_up_argv,
+    build_topic_inventory,
     build_yt_ytdlp_argv,
     build_ytdlp_argv,
+    classify_topic_message_file,
+    decode_topic_job_target,
     download_telegram_via_tdl,
+    encode_topic_job_target,
     extract_archive_7z,
     extract_course_archives,
     extract_gdrive_urls,
@@ -41,6 +45,7 @@ from downloads import (
     extract_yt_urls,
     find_course_archives,
     find_missing_split_parts,
+    format_topic_inventory,
     generate_course_checklist,
     is_geo_block_error,
     is_gofile_download_url,
@@ -48,6 +53,7 @@ from downloads import (
     is_tdl_session_error,
     parse_7z_slt_output,
     parse_course_command,
+    parse_course_command_with_limit,
     parse_download_requests,
     parse_floodwait_seconds,
     parse_tdl_chat_ls_json,
@@ -58,6 +64,8 @@ from downloads import (
     sanitize_course_name,
     sanitize_filename,
     search_local_upload_files,
+    select_topic_batch,
+    sort_topic_messages,
     upload_telegram_via_tdl,
     validate_archive_entry_path,
     validate_gdrive_url,
@@ -1094,6 +1102,236 @@ class TestDownloads(unittest.TestCase):
             self.assertEqual(captured[0][3], "up")
             self.assertIn("-t", captured[0])
             self.assertIn("-l", captured[0])
+
+    def test_topic_inventory_classification_and_sort(self) -> None:
+        raw_msgs = [
+            {"id": 30, "file": "Guia.pdf"},
+            {"id": 12, "file": "Parte.zip.002"},
+            {"id": 11, "file": "Parte.zip.001"},
+            {"id": 5, "file": "Aula 02.MKV"},
+            {"id": 2, "file": "Aula 01.mp4"},
+            {"id": 15, "file": "Extra.7z.001"},
+            {"id": 16, "file": "Backup.rar"},
+            {"id": 20, "file": "Bonus.webm"},
+            {"id": 25, "file": "Livro.epub"},
+        ]
+        self.assertEqual(classify_topic_message_file("Aula.m4v"), "videos")
+        self.assertEqual(classify_topic_message_file("Aula.avi"), "videos")
+        self.assertEqual(classify_topic_message_file("Aula.mov"), "videos")
+        self.assertEqual(classify_topic_message_file("mod.zip.999"), "zips")
+        self.assertEqual(classify_topic_message_file("mod.7z"), "zips")
+        self.assertEqual(classify_topic_message_file("doc.pdf"), "others")
+
+        sorted_msgs = sort_topic_messages(raw_msgs)
+        self.assertEqual([m["id"] for m in sorted_msgs], [2, 5, 11, 12, 15, 16, 20, 25, 30])
+
+        inv = build_topic_inventory(raw_msgs, already_done_ids={2, 11})
+        self.assertEqual(inv["videos"], 3)
+        self.assertEqual(inv["zips"], 4)
+        self.assertEqual(inv["others"], 2)
+        self.assertEqual(inv["total"], 9)
+        self.assertEqual(inv["done_videos"], 1)
+        self.assertEqual(inv["done_zips"], 1)
+        self.assertEqual(inv["done_total"], 2)
+        self.assertEqual(inv["remaining_total"], 7)
+
+        summary = format_topic_inventory(inv)
+        self.assertIn("🎬 3 vídeos · 📦 4 zips · 📄 2 outros", summary)
+        self.assertIn("Já baixados: 2 arquivo(s)", summary)
+
+    def test_select_topic_batch_incremental_and_modes(self) -> None:
+        # 25 videos + 2 split zips + 1 pdf, deliberately unsorted
+        msgs = [{"id": 100 + i, "file": f"Aula {i:02d}.mp4"} for i in range(1, 26)]
+        msgs.append({"id": 500, "file": "Materiais.zip.001"})
+        msgs.append({"id": 501, "file": "Materiais.zip.002"})
+        msgs.append({"id": 600, "file": "Cronograma.pdf"})
+        msgs.reverse()
+
+        batch1 = select_topic_batch(msgs, mode="videos_zips", limit=10, already_done_ids=set())
+        batch1_ids = [m["id"] for m in batch1]
+        self.assertEqual(batch1_ids, [101 + i for i in range(10)] + [500, 501])
+
+        done_after_1 = set(batch1_ids)
+        batch2 = select_topic_batch(msgs, mode="videos_zips", limit=20, already_done_ids=done_after_1)
+        batch2_ids = [m["id"] for m in batch2]
+        # Strictly videos 11..20 (skips 1..10 and already-downloaded zips!)
+        self.assertEqual(batch2_ids, [111 + i for i in range(10)])
+
+        # New zip added later gets picked up by zips_only and videos_zips
+        msgs_with_new_zip = list(msgs) + [{"id": 700, "file": "Bonus.zip"}]
+        zips_only = select_topic_batch(
+            msgs_with_new_zip,
+            mode="zips_only",
+            already_done_ids=done_after_1,
+        )
+        self.assertEqual([m["id"] for m in zips_only], [700])
+
+        done_after_2 = done_after_1 | set(batch2_ids) | {700}
+        remaining_all = select_topic_batch(msgs_with_new_zip, mode="all", already_done_ids=done_after_2)
+        self.assertEqual([m["id"] for m in remaining_all], [121, 122, 123, 124, 125, 600])
+
+    def test_download_telegram_topic_filtered_json_and_incremental_tracking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            fake_bin = root / "tdl"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_storage = root / "tdl-session"
+            fake_storage.mkdir()
+            dest = root / "cursos" / "Mandarim"
+
+            exported_msgs = (
+                [{"id": 200 + i, "file": f"Aula {i:02d}.mp4"} for i in range(1, 23)]
+                + [{"id": 301, "file": "Apostila.zip.001"}, {"id": 302, "file": "Apostila.zip.002"}]
+                + [{"id": 400, "file": "Guia.pdf"}]
+            )
+            exported_msgs.reverse()
+
+            filtered_payloads: list[dict] = []
+
+            def fake_run(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+                if "dl" in argv and "-u" in argv:
+                    return (1, "", "Error: invalid message 10333")
+                if "chat" in argv and "export" in argv:
+                    out_path = Path(argv[argv.index("-o") + 1])
+                    out_path.write_text(
+                        json.dumps({"id": 2453023315, "messages": exported_msgs}),
+                        encoding="utf-8",
+                    )
+                    return (0, "", "")
+                if "dl" in argv and "-f" in argv:
+                    f_path = Path(argv[argv.index("-f") + 1])
+                    data = json.loads(f_path.read_text(encoding="utf-8"))
+                    filtered_payloads.append(data)
+                    self.assertIn("--continue", argv)
+                    self.assertIn("--skip-same", argv)
+                    (dest / f"batch_{len(filtered_payloads)}.mp4").write_bytes(b"ok")
+                    return (0, "", "")
+                raise AssertionError(argv)
+
+            # 1) Probe with requested_limit=10 raises TopicConfirmationRequired with inventory
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_run):
+                with self.assertRaises(TopicConfirmationRequired) as ctx:
+                    download_telegram_via_tdl(
+                        "https://t.me/c/2453023315/10333",
+                        dest,
+                        state=store,
+                        requested_limit=10,
+                        tdl_bin=fake_bin,
+                        storage_path=fake_storage,
+                    )
+            self.assertEqual(ctx.exception.inventory["videos"], 22)
+            self.assertEqual(ctx.exception.inventory["zips"], 2)
+            self.assertEqual(ctx.exception.inventory["others"], 1)
+            self.assertEqual(ctx.exception.requested_limit, 10)
+            self.assertEqual(ctx.exception.selected_count, 12)
+
+            # 2) Execute batch 1: videos 1..10 + 2 zips
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_run):
+                download_telegram_via_tdl(
+                    "https://t.me/c/2453023315/10333",
+                    dest,
+                    state=store,
+                    confirm_topic=True,
+                    batch_mode="videos_zips",
+                    batch_limit=10,
+                    tdl_bin=fake_bin,
+                    storage_path=fake_storage,
+                )
+            self.assertEqual(len(filtered_payloads), 1)
+            self.assertEqual(
+                [m["id"] for m in filtered_payloads[0]["messages"]],
+                [201 + i for i in range(10)] + [301, 302],
+            )
+            self.assertEqual(
+                store.get_topic_downloaded_ids("2453023315", "10333"),
+                set([201 + i for i in range(10)] + [301, 302]),
+            )
+
+            # 3) Re-run limit=10 -> 0 remaining, tdl dl -f NOT called
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_run):
+                empty = download_telegram_via_tdl(
+                    "https://t.me/c/2453023315/10333",
+                    dest,
+                    state=store,
+                    confirm_topic=True,
+                    batch_mode="videos_zips",
+                    batch_limit=10,
+                    tdl_bin=fake_bin,
+                    storage_path=fake_storage,
+                )
+            self.assertEqual(empty, [])
+            self.assertEqual(len(filtered_payloads), 1)
+
+            # 4) Execute batch 2: limit=20 -> STRICTLY videos 11..20 (skips 1..10 and zips)
+            with mock.patch("downloads._run_cancellable_subprocess", side_effect=fake_run):
+                download_telegram_via_tdl(
+                    "https://t.me/c/2453023315/10333",
+                    dest,
+                    state=store,
+                    confirm_topic=True,
+                    batch_mode="videos_zips",
+                    batch_limit=20,
+                    tdl_bin=fake_bin,
+                    storage_path=fake_storage,
+                )
+            self.assertEqual(len(filtered_payloads), 2)
+            self.assertEqual(
+                [m["id"] for m in filtered_payloads[1]["messages"]],
+                [211 + i for i in range(10)],
+            )
+
+    def test_parse_course_command_with_limit_and_callbacks(self) -> None:
+        name, links, lim = parse_course_command_with_limit(
+            "IrmaosMandarim https://t.me/c/2453023315/10333 10"
+        )
+        self.assertEqual(name, "IrmaosMandarim")
+        self.assertEqual(links, "https://t.me/c/2453023315/10333")
+        self.assertEqual(lim, 10)
+
+        name2, links2, lim2 = parse_course_command_with_limit(
+            "https://t.me/c/2453023315/10333 20"
+        )
+        self.assertIsNone(name2)
+        self.assertEqual(links2, "https://t.me/c/2453023315/10333")
+        self.assertEqual(lim2, 20)
+
+        name3, links3, lim3 = parse_course_command_with_limit(
+            "IrmaosMandarim https://t.me/c/2453023315/10333"
+        )
+        self.assertEqual(name3, "IrmaosMandarim")
+        self.assertEqual(links3, "https://t.me/c/2453023315/10333")
+        self.assertIsNone(lim3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            inbox = DownloadInbox(state=store, data_mount=root, ismount=lambda _p: True)
+
+            for action, expected_mode, expected_lim in [
+                ("v10", "videos_zips", 10),
+                ("v20", "videos_zips", 20),
+                ("zips", "zips_only", None),
+                ("all", "all", None),
+            ]:
+                aid = store.create_pending_action(
+                    "tg_topic",
+                    {"url": "https://t.me/c/2453023315/10333", "dest": str(root / "c"), "count": 25},
+                    ttl_seconds=600,
+                )
+                toast, _edited, markup = inbox.handle_topic_confirm_callback(action, str(aid))
+                self.assertIn("fila", toast.lower())
+                self.assertIsNotNone(markup)
+                jobs = store.list_download_jobs(limit=10)
+                latest = max(jobs, key=lambda j: int(j["id"]))  # type: ignore[arg-type]
+                self.assertEqual(
+                    decode_topic_job_target(str(latest["url"])),
+                    ("https://t.me/c/2453023315/10333", expected_mode, expected_lim),
+                )
+
+            encoded = encode_topic_job_target("https://t.me/c/1/2", mode="videos_zips", limit=15)
+            self.assertEqual(decode_topic_job_target(encoded), ("https://t.me/c/1/2", "videos_zips", 15))
+            self.assertEqual(decode_topic_job_target("https://t.me/c/1/2"), ("https://t.me/c/1/2", "all", None))
 
 
 if __name__ == "__main__":

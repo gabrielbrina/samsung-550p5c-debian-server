@@ -103,7 +103,7 @@ HELP_TEXT = (
     "/nota <texto> — nota rápida no SilverBullet (Inbox/YYYY-MM-DD.md)\n"
     "/salvar <URL> [domingo] — salvar link no Readeck (tag domingo opcional)\n"
     "/gasto <valor> <descrição> — registrar gasto no ezBookkeeping (com confirmação)\n"
-    "/curso <nome> [links...] — define pasta ou baixa lista de links t.me/c/... em /srv/dados/midia/cursos/<nome>\n"
+    "/curso <nome> [links...] [N] — define pasta ou baixa tópico/links t.me/c/... (N = até N vídeos + ZIPs)\n"
     "/deszipar <nome> — extrai .zip/.zip.001/.7z/.rar em /srv/dados/midia/cursos/<nome>/extraido\n"
     "/catalogo atualizar [force] — indexa tópicos de fóruns no SQLite local (cooldown 24h)\n"
     "/buscar <termo> — busca tópicos no catálogo local (zero API Telegram)\n"

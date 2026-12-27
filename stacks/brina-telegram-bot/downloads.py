@@ -207,12 +207,28 @@ class TopicConfirmationRequired(DownloadError):
         url: str,
         dest: Path,
         file_count: int,
+        inventory: dict[str, int] | None = None,
+        requested_limit: int | None = None,
+        selected_count: int | None = None,
     ) -> None:
         self.chat_id = chat_id
         self.topic_id = topic_id
         self.url = url
         self.dest = dest
         self.file_count = file_count
+        self.inventory = inventory or {
+            "videos": 0,
+            "zips": 0,
+            "others": file_count,
+            "total": file_count,
+            "done_videos": 0,
+            "done_zips": 0,
+            "done_others": 0,
+            "done_total": 0,
+            "remaining_total": file_count,
+        }
+        self.requested_limit = requested_limit
+        self.selected_count = selected_count
         super().__init__(
             f"Tópico {topic_id} contém {file_count} arquivos. Confirmação necessária antes de baixar."
         )
@@ -539,6 +555,152 @@ def parse_course_command(arg: str) -> tuple[str | None, str]:
             links_part = f"{links_part}\n{rest_lines}"
         return (name_part or None, links_part)
     return (first_line or None, rest_lines)
+
+
+def parse_course_command_with_limit(arg: str) -> tuple[str | None, str, int | None]:
+    """Split `/curso [Nome] <link> [N]` into (course_name, links_text, optional_video_limit)."""
+    course_name, links_text = parse_course_command(arg)
+    if not links_text:
+        return (course_name, links_text, None)
+    tokens = links_text.split()
+    if len(tokens) >= 2 and tokens[-1].isascii() and tokens[-1].isdigit():
+        candidate_limit = int(tokens[-1])
+        if 1 <= candidate_limit <= 9999:
+            trimmed = links_text.rsplit(tokens[-1], 1)[0].strip()
+            if extract_telegram_urls(trimmed):
+                return (course_name, trimmed, candidate_limit)
+    return (course_name, links_text, None)
+
+
+_TOPIC_VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v")
+_TOPIC_ARCHIVE_EXTS = (".zip", ".7z", ".rar")
+_TOPIC_SPLIT_ARCHIVE_RE = re.compile(r"\.(?:zip|7z)\.(?:00[1-9]|0[1-9]\d|[1-9]\d\d)$", re.IGNORECASE)
+
+
+def classify_topic_message_file(filename: str) -> str:
+    """Classify a tdl exported message filename as 'videos', 'zips', or 'others'."""
+    lower = str(filename or "").strip().lower()
+    if lower.endswith(_TOPIC_VIDEO_EXTS):
+        return "videos"
+    if lower.endswith(_TOPIC_ARCHIVE_EXTS) or _TOPIC_SPLIT_ARCHIVE_RE.search(lower):
+        return "zips"
+    return "others"
+
+
+def sort_topic_messages(messages: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Return topic messages sorted ascending by numeric message ID (chronological order)."""
+    valid: list[dict[str, object]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        mid = msg.get("id")
+        if type(mid) is int:
+            valid.append(msg)
+    return sorted(valid, key=lambda m: int(m["id"]))  # type: ignore[arg-type]
+
+
+def build_topic_inventory(
+    messages: list[dict[str, object]],
+    already_done_ids: set[int] | None = None,
+) -> dict[str, int]:
+    """Compute counts of videos, zips, and others (total and already downloaded)."""
+    sorted_msgs = sort_topic_messages(messages)
+    done = set(already_done_ids or ())
+    counts = {
+        "videos": 0,
+        "zips": 0,
+        "others": 0,
+        "done_videos": 0,
+        "done_zips": 0,
+        "done_others": 0,
+    }
+    for msg in sorted_msgs:
+        cat = classify_topic_message_file(str(msg.get("file") or ""))
+        counts[cat] += 1
+        if int(msg["id"]) in done:  # type: ignore[arg-type]
+            counts[f"done_{cat}"] += 1
+    total = counts["videos"] + counts["zips"] + counts["others"]
+    done_total = counts["done_videos"] + counts["done_zips"] + counts["done_others"]
+    return {
+        **counts,
+        "total": total,
+        "done_total": done_total,
+        "remaining_total": max(0, total - done_total),
+    }
+
+
+def format_topic_inventory(inventory: dict[str, int]) -> str:
+    """Format a crisp Portuguese summary line for a topic inventory."""
+    v = int(inventory.get("videos", 0))
+    z = int(inventory.get("zips", 0))
+    o = int(inventory.get("others", 0))
+    t = int(inventory.get("total", v + z + o))
+    dv = int(inventory.get("done_videos", 0))
+    dz = int(inventory.get("done_zips", 0))
+    do = int(inventory.get("done_others", 0))
+    dt = int(inventory.get("done_total", dv + dz + do))
+    line = f"🎬 {v} vídeos · 📦 {z} zips · 📄 {o} outros (total: {t})"
+    if dt > 0:
+        line += f"\n✅ Já baixados: {dt} arquivo(s) ({dv} vídeos · {dz} zips · {do} outros)"
+    return line
+
+
+def select_topic_batch(
+    messages: list[dict[str, object]],
+    mode: str = "all",
+    limit: int | None = None,
+    already_done_ids: set[int] | None = None,
+) -> list[dict[str, object]]:
+    """Select topic messages to download in chronological order, skipping already_done_ids.
+
+    Modes:
+      - "videos_zips": first `limit` videos (chronological) PLUS all zips, minus already_done_ids.
+      - "zips_only": all zips, minus already_done_ids.
+      - "all": all messages, minus already_done_ids.
+    """
+    sorted_msgs = sort_topic_messages(messages)
+    done = set(already_done_ids or ())
+    if mode == "videos_zips":
+        videos = [m for m in sorted_msgs if classify_topic_message_file(str(m.get("file") or "")) == "videos"]
+        selected_videos = videos[:limit] if (limit is not None and limit >= 0) else videos
+        target_ids = {int(m["id"]) for m in selected_videos}  # type: ignore[arg-type]
+        for m in sorted_msgs:
+            if classify_topic_message_file(str(m.get("file") or "")) == "zips":
+                target_ids.add(int(m["id"]))  # type: ignore[arg-type]
+        return [m for m in sorted_msgs if int(m["id"]) in target_ids and int(m["id"]) not in done]  # type: ignore[arg-type]
+    if mode == "zips_only":
+        return [
+            m
+            for m in sorted_msgs
+            if classify_topic_message_file(str(m.get("file") or "")) == "zips"
+            and int(m["id"]) not in done  # type: ignore[arg-type]
+        ]
+    if mode == "all":
+        return [m for m in sorted_msgs if int(m["id"]) not in done]  # type: ignore[arg-type]
+    raise ValueError(f"Modo de lote inválido: {mode}")
+
+
+def encode_topic_job_target(url: str, *, mode: str = "all", limit: int | None = None) -> str:
+    """Encode a telegram topic job target with optional batch mode/limit."""
+    if mode == "all" and limit is None:
+        return url
+    return json.dumps({"url": url, "mode": mode, "limit": limit}, ensure_ascii=False)
+
+
+def decode_topic_job_target(raw: str) -> tuple[str, str, int | None]:
+    """Decode a telegram job target back into (url, mode, limit)."""
+    stripped = str(raw).strip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, dict) and isinstance(data.get("url"), str):
+                mode = str(data.get("mode") or "all")
+                raw_lim = data.get("limit")
+                lim = int(raw_lim) if type(raw_lim) is int and raw_lim >= 0 else None
+                return (data["url"], mode, lim)
+        except (ValueError, TypeError):
+            pass
+    return (stripped, "all", None)
 
 
 def _redact_proxy_secret(message: str, proxy: str) -> str:
@@ -1601,6 +1763,9 @@ def download_telegram_via_tdl(
     *,
     state: object | None = None,
     confirm_topic: bool = False,
+    batch_mode: str = "all",
+    batch_limit: int | None = None,
+    requested_limit: int | None = None,
     tdl_bin: Path = DEFAULT_TDL_BIN,
     storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
     timeout: int = TDL_DOWNLOAD_TIMEOUT_SECONDS,
@@ -1649,6 +1814,7 @@ def download_telegram_via_tdl(
                 msg_id,
             )
             tmp_path: Path | None = None
+            filtered_path: Path | None = None
             try:
                 with tempfile.NamedTemporaryFile(prefix="tdl-topic-", suffix=".json", delete=False) as tmp_fh:
                     tmp_path = Path(tmp_fh.name)
@@ -1680,17 +1846,60 @@ def download_telegram_via_tdl(
                     raise DownloadError(
                         f"Nenhum arquivo baixável encontrado na mensagem/tópico {msg_id}."
                     )
-                if len(messages) > 1 and not confirm_topic:
+                sorted_msgs = sort_topic_messages(messages)
+                if not sorted_msgs:
+                    raise DownloadError(
+                        f"Nenhum arquivo baixável encontrado na mensagem/tópico {msg_id}."
+                    )
+                already_done_ids: set[int] = set()
+                getter = getattr(state, "get_topic_downloaded_ids", None)
+                if callable(getter):
+                    already_done_ids = set(getter(chat_id, msg_id))
+                inventory = build_topic_inventory(sorted_msgs, already_done_ids)
+                if not confirm_topic and (len(sorted_msgs) > 1 or requested_limit is not None):
+                    if requested_limit is not None:
+                        sel_count = len(
+                            select_topic_batch(
+                                sorted_msgs,
+                                mode="videos_zips",
+                                limit=requested_limit,
+                                already_done_ids=already_done_ids,
+                            )
+                        )
+                    else:
+                        sel_count = inventory["remaining_total"]
                     raise TopicConfirmationRequired(
                         chat_id=chat_id,
                         topic_id=msg_id,
                         url=url,
                         dest=dest,
-                        file_count=len(messages),
+                        file_count=len(sorted_msgs),
+                        inventory=inventory,
+                        requested_limit=requested_limit,
+                        selected_count=sel_count,
                     )
+                selected_msgs = select_topic_batch(
+                    sorted_msgs,
+                    mode=batch_mode,
+                    limit=batch_limit,
+                    already_done_ids=already_done_ids,
+                )
+                if not selected_msgs:
+                    return []
+                filtered_payload = {**payload, "messages": selected_msgs}
+                with tempfile.NamedTemporaryFile(
+                    prefix="tdl-topic-filtered-",
+                    suffix=".json",
+                    delete=False,
+                ) as filt_fh:
+                    filtered_path = Path(filt_fh.name)
+                filtered_path.write_text(
+                    json.dumps(filtered_payload, ensure_ascii=False),
+                    encoding="utf-8",
+                )
                 file_argv = build_tdl_file_argv(
                     tdl_bin,
-                    tmp_path,
+                    filtered_path,
                     dest,
                     storage_path=storage_path,
                 )
@@ -1706,9 +1915,18 @@ def download_telegram_via_tdl(
                     _record_floodwait_if_detected(dl_tail, state, now=clock())
                     _raise_if_tdl_session_error(dl_tail, storage_path)
                     raise DownloadError(dl_tail or f"tdl saiu com código {dl_rc}")
+                recorder = getattr(state, "record_topic_downloaded_msgs", None)
+                if callable(recorder):
+                    recorder(
+                        chat_id,
+                        msg_id,
+                        [(int(m["id"]), str(m.get("file") or "")) for m in selected_msgs],  # type: ignore[arg-type]
+                    )
             finally:
                 if tmp_path is not None:
                     tmp_path.unlink(missing_ok=True)
+                if filtered_path is not None:
+                    filtered_path.unlink(missing_ok=True)
         else:
             raise DownloadError(tail or f"tdl saiu com código {rc}")
 
@@ -2198,6 +2416,7 @@ class DownloadInbox:
         text: str,
         *,
         course_name: str | None = None,
+        topic_limit: int | None = None,
     ) -> tuple[str, dict | None] | None:
         """If text has supported URLs, persist jobs in SQLite and wake the single worker."""
         effective_course = course_name if course_name is not None else self.get_active_course()
@@ -2218,9 +2437,16 @@ class DownloadInbox:
         enqueued: list[tuple[int, DownloadRequest]] = []
         rejected = 0
         for req in requests:
+            job_target = req.target
+            if req.kind == "telegram" and topic_limit is not None:
+                job_target = encode_topic_job_target(
+                    req.target,
+                    mode="videos_zips",
+                    limit=topic_limit,
+                )
             job_id = self._state.enqueue_download_job(
                 req.kind,
-                req.target,
+                job_target,
                 str(req.dest),
                 max_queued=self._max_queued,
             )
@@ -2359,12 +2585,15 @@ class DownloadInbox:
         )
 
     def handle_topic_confirm_callback(self, action: str, raw_id: str) -> tuple[str, str, dict | None]:
-        """Handle tgtopic:ok:<id> or tgtopic:no:<id> confirmation for multi-file forum topics."""
-        if action not in ("ok", "no") or not raw_id.isascii() or not raw_id.isdigit():
+        """Handle tgtopic:<action>:<id> callbacks for multi-file forum topics."""
+        valid_video_batch = action.startswith("v") and action[1:].isascii() and action[1:].isdigit()
+        if action not in ("ok", "no", "zips", "all") and not valid_video_batch:
+            return ("Ação inválida.", "Ação de confirmação inválida.", None)
+        if not raw_id.isascii() or not raw_id.isdigit():
             return ("Ação inválida.", "Ação de confirmação inválida.", None)
         if self._state is None:
             return ("Estado indisponível.", "Erro: estado SQLite indisponível.", None)
-        new_status = "confirmed" if action == "ok" else "cancelled"
+        new_status = "cancelled" if action == "no" else "confirmed"
         status, payload = self._state.consume_pending_action(int(raw_id), "tg_topic", new_status=new_status)
         if status == "expired":
             return ("Confirmação expirada.", "⌛ Confirmação de tópico expirada (limite de 10 min).", None)
@@ -2377,9 +2606,29 @@ class DownloadInbox:
         if action == "no":
             return ("Cancelado.", f"❌ Download do tópico cancelado ({count} arquivos).", None)
 
+        if action == "zips":
+            mode, limit = "zips_only", None
+            label = "só todos os ZIPs"
+        elif action == "all":
+            mode, limit = "all", None
+            label = f"tudo restante ({count} arquivos no tópico)"
+        elif valid_video_batch:
+            mode, limit = "videos_zips", int(action[1:])
+            label = f"até {limit} vídeos + ZIPs"
+        else:
+            mode = str(payload.get("mode") or "all")
+            raw_lim = payload.get("limit")
+            limit = int(raw_lim) if type(raw_lim) is int and raw_lim >= 0 else None
+            label = (
+                f"vídeos 1..{limit} + ZIPs"
+                if (mode == "videos_zips" and limit is not None)
+                else f"{count} arquivos"
+            )
+
+        encoded_target = encode_topic_job_target(url, mode=mode, limit=limit)
         job_id = self._state.enqueue_download_job(
             "telegram_topic",
-            url,
+            encoded_target,
             dest,
             max_queued=self._max_queued,
         )
@@ -2388,7 +2637,7 @@ class DownloadInbox:
         self._wakeup.set()
         return (
             "Download na fila!",
-            f"📥 Download do tópico confirmado (#{job_id}, {count} arquivos) → {dest}\nUse /fila para acompanhar.",
+            f"📥 Download do tópico confirmado (#{job_id}, {label}) → {dest}\nUse /fila para acompanhar.",
             self.cancel_markup(job_id),
         )
 
@@ -2596,11 +2845,20 @@ class DownloadInbox:
                     active=False,
                 )
             elif kind in ("telegram", "telegram_topic"):
+                topic_url, spec_mode, spec_limit = decode_topic_job_target(target)
+                req_lim = (
+                    spec_limit
+                    if (kind == "telegram" and spec_mode == "videos_zips" and spec_limit is not None)
+                    else None
+                )
                 files = download_telegram_via_tdl(
-                    target,
+                    topic_url,
                     dest,
                     state=self._state,
                     confirm_topic=(kind == "telegram_topic"),
+                    batch_mode=spec_mode if kind == "telegram_topic" else "all",
+                    batch_limit=spec_limit if kind == "telegram_topic" else None,
+                    requested_limit=req_lim,
                     tdl_bin=self._tdl_bin,
                     storage_path=self._tdl_storage_path,
                     cancel_event=cancel_event,
@@ -2686,40 +2944,98 @@ class DownloadInbox:
             else:
                 raise DownloadError(f"Tipo de download desconhecido: {kind}")
         except TopicConfirmationRequired as exc:
-            action_id = self._state.create_pending_action(
-                "tg_topic",
-                {
-                    "url": exc.url,
-                    "dest": str(exc.dest),
-                    "chat_id": exc.chat_id,
-                    "topic_id": exc.topic_id,
-                    "count": exc.file_count,
-                },
-                ttl_seconds=600,
-            )
+            inv = exc.inventory
+            inv_text = format_topic_inventory(inv)
+            zips_count = int(inv.get("zips", 0))
+            done_videos = int(inv.get("done_videos", 0))
+            if exc.requested_limit is not None and exc.selected_count == 0:
+                self._state.update_download_job(
+                    job_id,
+                    status="done",
+                    result=f"vídeos 1..{exc.requested_limit} + ZIPs já baixados",
+                )
+                _report(
+                    f"✅ #{job_id} Tópico t.me/c/{exc.chat_id}/{exc.topic_id}\n"
+                    f"{inv_text}\n"
+                    f"Os vídeos 1..{exc.requested_limit} e todos os ZIPs já foram baixados!",
+                    active=False,
+                )
+                return
+            action_payload: dict[str, object] = {
+                "url": exc.url,
+                "dest": str(exc.dest),
+                "chat_id": exc.chat_id,
+                "topic_id": exc.topic_id,
+                "count": exc.file_count,
+            }
+            if exc.requested_limit is not None:
+                action_payload["mode"] = "videos_zips"
+                action_payload["limit"] = exc.requested_limit
+                action_id = self._state.create_pending_action(
+                    "tg_topic",
+                    action_payload,
+                    ttl_seconds=600,
+                )
+                confirm_kb = {
+                    "inline_keyboard": [
+                        [
+                            {
+                                "text": f"✅ Baixar vídeos 1..{exc.requested_limit} + {zips_count} ZIPs",
+                                "callback_data": f"tgtopic:ok:{action_id}",
+                            },
+                            {
+                                "text": "❌ Cancelar",
+                                "callback_data": f"tgtopic:no:{action_id}",
+                            },
+                        ]
+                    ]
+                }
+            else:
+                action_id = self._state.create_pending_action(
+                    "tg_topic",
+                    action_payload,
+                    ttl_seconds=600,
+                )
+                if done_videos >= 10:
+                    step1 = done_videos + 10
+                    step2 = done_videos + 20
+                    label1 = f"🎬 Até {step1} (+10)"
+                    label2 = f"🎬 Até {step2} (+20)"
+                else:
+                    step1 = 10
+                    step2 = 20
+                    label1 = "🎬 Até 10 vídeos + ZIPs"
+                    label2 = "🎬 Até 20 vídeos + ZIPs"
+                kb_rows: list[list[dict[str, str]]] = [
+                    [
+                        {"text": label1, "callback_data": f"tgtopic:v{step1}:{action_id}"},
+                        {"text": label2, "callback_data": f"tgtopic:v{step2}:{action_id}"},
+                    ]
+                ]
+                if zips_count > 0:
+                    kb_rows.append(
+                        [
+                            {
+                                "text": f"📦 Só todos os ZIPs ({zips_count})",
+                                "callback_data": f"tgtopic:zips:{action_id}",
+                            }
+                        ]
+                    )
+                kb_rows.append(
+                    [{"text": "⬇️ Baixar tudo (restantes)", "callback_data": f"tgtopic:all:{action_id}"}]
+                )
+                kb_rows.append([{"text": "❌ Cancelar", "callback_data": f"tgtopic:no:{action_id}"}])
+                confirm_kb = {"inline_keyboard": kb_rows}
             self._state.update_download_job(
                 job_id,
                 status="cancelled",
                 result=f"aguardando confirmação ({exc.file_count} arquivos)",
             )
-            confirm_kb = {
-                "inline_keyboard": [
-                    [
-                        {
-                            "text": f"✅ Baixar {exc.file_count} arquivos",
-                            "callback_data": f"tgtopic:ok:{action_id}",
-                        },
-                        {
-                            "text": "❌ Cancelar",
-                            "callback_data": f"tgtopic:no:{action_id}",
-                        },
-                    ]
-                ]
-            }
             _report(
-                f"⚠️ #{job_id} O link t.me/c/{exc.chat_id}/{exc.topic_id} é um tópico com {exc.file_count} arquivos.\n"
+                f"📋 #{job_id} Tópico t.me/c/{exc.chat_id}/{exc.topic_id}\n"
+                f"{inv_text}\n"
                 f"Destino: {exc.dest}\n"
-                "Deseja baixar o tópico inteiro? (Expira em 10 min)",
+                "Escolha o lote para baixar (expira em 10 min):",
                 active=False,
                 reply_markup=confirm_kb,
             )

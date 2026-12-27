@@ -17,6 +17,7 @@ from downloads import (
     extract_telegram_urls,
     generate_course_checklist,
     parse_course_command,
+    parse_course_command_with_limit,
     parse_telegram_chat_topic,
     sanitize_course_name,
 )
@@ -52,6 +53,7 @@ def _handle_curso_command(
         active_line = f"\nPasta ativa atual: {active}" if active else ""
         return (
             "Uso: /curso <Nome da Pasta> + lista de links t.me/c/...\n"
+            "Ou envie /curso [Nome] <link> [N] para baixar até N vídeos + todos os ZIPs.\n"
             "Ou envie /curso <link> para resolver o nome pelo catálogo local.\n"
             "Ou envie /curso <Nome> agora e cole os links na próxima mensagem.\n"
             "Para limpar a pasta ativa: /curso sair"
@@ -62,7 +64,7 @@ def _handle_curso_command(
         inbox.clear_active_course()
         return ("Pasta de curso ativa limpa. Próximos links t.me vão para 'geral'.", None)
 
-    course_name, links_text = parse_course_command(arg)
+    course_name, links_text, topic_limit = parse_course_command_with_limit(arg)
     tg_urls = extract_telegram_urls(links_text) if links_text else []
     if tg_urls:
         effective = course_name
@@ -73,7 +75,11 @@ def _handle_curso_command(
                 if found is not None:
                     effective = sanitize_course_name(found["topic_title"], fallback="geral")
         effective = effective or inbox.get_active_course() or "geral"
-        enqueued = inbox.enqueue_from_text(links_text, course_name=effective)
+        enqueued = inbox.enqueue_from_text(
+            links_text,
+            course_name=effective,
+            topic_limit=topic_limit,
+        )
         if enqueued is not None:
             return enqueued
     safe_name, dest = inbox.set_active_course(course_name or arg)
@@ -160,11 +166,14 @@ def _handle_callback(
 
     if cb_data.startswith("tgtopic:"):
         parts = cb_data.split(":", 2)
-        if len(parts) == 3 and parts[1] in ("ok", "no"):
-            toast, edited, markup = inbox.handle_topic_confirm_callback(parts[1], parts[2])
-            telegram.answer_callback_query(callback_query_id, toast)
-            telegram.edit_message_text(chat_id, message_id, edited, reply_markup=markup)
-            return
+        if len(parts) == 3:
+            action = parts[1]
+            valid_v = action.startswith("v") and action[1:].isascii() and action[1:].isdigit()
+            if action in ("ok", "no", "zips", "all") or valid_v:
+                toast, edited, markup = inbox.handle_topic_confirm_callback(action, parts[2])
+                telegram.answer_callback_query(callback_query_id, toast)
+                telegram.edit_message_text(chat_id, message_id, edited, reply_markup=markup)
+                return
         telegram.answer_callback_query(callback_query_id, "Ação inválida.")
         return
 

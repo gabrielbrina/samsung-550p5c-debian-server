@@ -152,6 +152,18 @@ class StateStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_pending_actions_status ON pending_actions(status, expires_at);"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS topic_downloaded_msgs (
+                    chat_id INTEGER NOT NULL,
+                    topic_id INTEGER NOT NULL,
+                    msg_id INTEGER NOT NULL,
+                    filename TEXT NOT NULL DEFAULT '',
+                    downloaded_at REAL NOT NULL,
+                    PRIMARY KEY (chat_id, topic_id, msg_id)
+                );
+                """
+            )
             conn.execute("COMMIT;")
         except Exception:
             conn.execute("ROLLBACK;")
@@ -782,6 +794,64 @@ class StateStore:
             if not isinstance(data, dict):
                 return ("invalid", None)
             return ("ok", data)
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _norm_int_id(raw: int | str) -> int:
+        text = str(raw).strip()
+        if text.startswith("-100"):
+            text = text[4:]
+        return int(text)
+
+    def get_topic_downloaded_ids(self, chat_id: int | str, topic_id: int | str) -> set[int]:
+        """Return set of already-downloaded message IDs for a (chat_id, topic_id) pair."""
+        cid = self._norm_int_id(chat_id)
+        tid = self._norm_int_id(topic_id)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT msg_id
+                FROM topic_downloaded_msgs
+                WHERE chat_id = ? AND topic_id = ?;
+                """,
+                (cid, tid),
+            ).fetchall()
+            return {int(r["msg_id"]) for r in rows}
+        finally:
+            conn.close()
+
+    def record_topic_downloaded_msgs(
+        self,
+        chat_id: int | str,
+        topic_id: int | str,
+        items: list[tuple[int, str]],
+    ) -> int:
+        """Record completed (msg_id, filename) entries for a (chat_id, topic_id) topic."""
+        if not items:
+            return 0
+        cid = self._norm_int_id(chat_id)
+        tid = self._norm_int_id(topic_id)
+        now = self._clock()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.executemany(
+                """
+                INSERT INTO topic_downloaded_msgs(chat_id, topic_id, msg_id, filename, downloaded_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, topic_id, msg_id) DO UPDATE SET
+                    filename = excluded.filename,
+                    downloaded_at = excluded.downloaded_at;
+                """,
+                [(cid, tid, int(mid), str(fname)[:300], now) for mid, fname in items],
+            )
+            conn.execute("COMMIT;")
+            return len(items)
         except Exception:
             conn.execute("ROLLBACK;")
             raise

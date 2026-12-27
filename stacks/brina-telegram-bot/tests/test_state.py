@@ -170,6 +170,34 @@ class TestStateStore(unittest.TestCase):
         self.assertEqual(len(self.store.search_telegram_topics("acervo", limit=8)), 2)
         self.assertEqual(self.store.search_telegram_topics("   "), [])
 
+    def test_topic_downloaded_msgs_tracking(self) -> None:
+        self.assertEqual(self.store.get_topic_downloaded_ids("2453023315", "10333"), set())
+        recorded = self.store.record_topic_downloaded_msgs(
+            "-1002453023315",
+            10333,
+            [(101, "Aula 01.mp4"), (102, "Aula 02.mp4"), (103, "Apostila.zip.001")],
+        )
+        self.assertEqual(recorded, 3)
+        self.assertEqual(
+            self.store.get_topic_downloaded_ids("2453023315", "10333"),
+            {101, 102, 103},
+        )
+        # Idempotent upsert
+        self.assertEqual(
+            self.store.record_topic_downloaded_msgs(
+                2453023315,
+                10333,
+                [(102, "Aula 02 v2.mp4"), (104, "Aula 03.mp4")],
+            ),
+            2,
+        )
+        self.assertEqual(
+            self.store.get_topic_downloaded_ids("-1002453023315", "10333"),
+            {101, 102, 103, 104},
+        )
+        # Different topic is isolated
+        self.assertEqual(self.store.get_topic_downloaded_ids("2453023315", "99999"), set())
+
 
 if __name__ == "__main__":
     unittest.main()
