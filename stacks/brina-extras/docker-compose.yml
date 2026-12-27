@@ -70,6 +70,12 @@ services:
         bind:
           create_host_path: false
       - type: bind
+        source: ${COPYPARTY_CURSOS_DIR:-/srv/dados/midia/cursos}
+        target: /w/cursos
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
         source: ${COPYPARTY_TELEGRAM_DIR:-/srv/dados/compartilhado/telegram}
         target: /w/telegram
         read_only: true

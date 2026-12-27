@@ -1,4 +1,4 @@
-"""Gofile, Google Drive, X/Twitter, and YouTube downloader inbox (stdlib + gdown + yt-dlp)."""
+"""Gofile, Google Drive, X/Twitter, YouTube, and Telegram (tdl) downloader inbox."""
 
 from __future__ import annotations
 
@@ -21,11 +21,46 @@ COPYPARTY_BASE_URL = "https://files.home.gabrielbrina.com.br"
 COPYPARTY_ROOT_MAP: tuple[tuple[str, str], ...] = (
     ("midia/filmes", "filmes"),
     ("midia/series", "series"),
+    ("midia/cursos", "cursos"),
     ("compartilhado/telegram/x", "telegram/x"),
     ("compartilhado/telegram/yt", "telegram/yt"),
 )
 DEFAULT_GDOWN_BIN = Path("/opt/samsung-homelab-bot/.venv/bin/gdown")
 DEFAULT_YTDLP_BIN = Path("/usr/local/bin/yt-dlp")
+DEFAULT_TDL_BIN = Path("/usr/local/bin/tdl")
+DEFAULT_TDL_STORAGE_PATH = Path("/var/lib/brina-telegram-bot/tdl")
+CURSOS_SUBDIR = "midia/cursos"
+TDL_DOWNLOAD_TIMEOUT_SECONDS = 3600
+TDL_ALLOWED_HOSTS = frozenset({"t.me", "www.t.me"})
+_TG_PRIVATE_PATH_RE = re.compile(r"^/c/([0-9]+)/([0-9]+)(?:/([0-9]+))?/?$")
+_TG_PUBLIC_PATH_RE = re.compile(r"^/([A-Za-z][A-Za-z0-9_]{3,31})/([0-9]+)/?$")
+_TG_RESERVED_PATHS = frozenset(
+    {
+        "joinchat",
+        "addstickers",
+        "addemoji",
+        "addtheme",
+        "share",
+        "proxy",
+        "socks",
+        "login",
+        "confirmphone",
+        "setlanguage",
+    }
+)
+_TDL_NOT_LOGGED_IN_MARKERS = (
+    "not logged in",
+    "login required",
+    "please login",
+    "unauthorized",
+    "auth_key_unregistered",
+    "session_revoked",
+    "session_expired",
+    "no session",
+    "namespace",
+    "cannot open storage",
+    "no such file",
+)
 X_DOWNLOAD_SUBDIR = "compartilhado/telegram/x"
 X_VIDEO_FORMAT = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo[ext=mp4]/best"
 X_MAX_TELEGRAM_VIDEO_BYTES = 45 * 1024 * 1024
@@ -83,7 +118,8 @@ GOFILE_UA = (
 CHUNK_SIZE = 256 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 1800
 MAX_CONCURRENT_DOWNLOADS = 1
-MAX_QUEUED_JOBS = 10
+MAX_QUEUED_JOBS = 50
+ACTIVE_COURSE_TTL_SECONDS = 3600.0
 PROGRESS_EDIT_INTERVAL_SECONDS = 12.0
 
 _GOFILE_URL_RE = re.compile(r"https?://(?:www\.)?gofile\.io/d/([A-Za-z0-9]+)", re.IGNORECASE)
@@ -150,6 +186,33 @@ def sanitize_filename(name: str, fallback: str = "download.bin") -> str:
     if not base or base in (".", ".."):
         return fallback
     return base
+
+
+def sanitize_course_name(name: str | None, fallback: str = "geral") -> str:
+    """Sanitize a course folder name safely (no path traversal, safe chars only)."""
+    if not name:
+        return fallback
+    raw = name.strip().replace("\x00", "")
+    if not raw or ".." in raw or "/" in raw or "\\" in raw:
+        return fallback
+    # Keep letters (including PT-BR accents), digits, spaces, hyphens, and underscores.
+    cleaned = re.sub(r"[^A-Za-z0-9À-ÖØ-öø-ÿ _-]+", "", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._-")
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned[:64].rstrip(" ._-") or fallback
+
+
+def resolve_course_destination(course_name: str | None = None, data_mount: Path = DATA_MOUNT) -> Path:
+    """Resolve /srv/dados/midia/cursos/<sanitized>/ guaranteeing containment under cursos."""
+    base = data_mount / CURSOS_SUBDIR
+    safe_name = sanitize_course_name(course_name, fallback="geral")
+    dest = base / safe_name
+    base_resolved = base.resolve(strict=False)
+    dest_resolved = dest.resolve(strict=False)
+    if dest_resolved.parent != base_resolved:
+        return base / "geral"
+    return dest
 
 
 def extract_gofile_ids(text: str) -> list[str]:
@@ -291,6 +354,80 @@ def is_geo_block_error(message: str) -> bool:
     return any(marker in lower for marker in _GEO_BLOCK_MARKERS)
 
 
+def validate_telegram_url(raw_url: str) -> str | None:
+    """Strictly validate a Telegram message link (t.me/c/<id>/<msg>[/<topic>] or t.me/<user>/<msg>)."""
+    url = raw_url.strip().rstrip(_TRAILING_PUNCT)
+    if not url or url.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("https", "http"):
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    host = (parts.hostname or "").lower()
+    if host not in TDL_ALLOWED_HOSTS:
+        return None
+    if parts.port is not None and parts.port not in (80, 443):
+        return None
+
+    path = parts.path
+    priv_match = _TG_PRIVATE_PATH_RE.fullmatch(path)
+    if priv_match:
+        channel_id, first_id, second_id = priv_match.group(1), priv_match.group(2), priv_match.group(3)
+        norm_path = f"/c/{channel_id}/{first_id}/{second_id}" if second_id else f"/c/{channel_id}/{first_id}"
+    else:
+        pub_match = _TG_PUBLIC_PATH_RE.fullmatch(path)
+        if not pub_match:
+            return None
+        username, msg_id = pub_match.group(1), pub_match.group(2)
+        if username.lower() in _TG_RESERVED_PATHS:
+            return None
+        norm_path = f"/{username}/{msg_id}"
+
+    qs = parse_qs(parts.query, keep_blank_values=True)
+    norm_query = "single" if "single" in qs else ""
+    return urlunsplit(("https", "t.me", norm_path, norm_query, ""))
+
+
+def extract_telegram_urls(text: str) -> list[str]:
+    """Extract unique validated Telegram message URLs in appearance order."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for candidate in _URL_CANDIDATE_RE.findall(text):
+        validated = validate_telegram_url(candidate)
+        if validated is not None and validated not in seen:
+            seen.add(validated)
+            result.append(validated)
+    return result
+
+
+def parse_course_command(arg: str) -> tuple[str | None, str]:
+    """Split `/curso <Nome>` argument into (course_name, remaining_text_with_links).
+
+    Supports:
+      - `/curso Python 2026\nhttps://t.me/c/123/1\nhttps://t.me/c/123/2`
+      - `/curso Python https://t.me/c/123/1`
+      - `/curso Python 2026` (no links yet)
+    """
+    stripped = arg.strip()
+    if not stripped:
+        return (None, "")
+    lines = stripped.splitlines()
+    first_line = lines[0].strip()
+    rest_lines = "\n".join(lines[1:]).strip()
+    match = _URL_CANDIDATE_RE.search(first_line)
+    if match:
+        name_part = first_line[: match.start()].strip()
+        links_part = first_line[match.start() :].strip()
+        if rest_lines:
+            links_part = f"{links_part}\n{rest_lines}"
+        return (name_part or None, links_part)
+    return (first_line or None, rest_lines)
+
+
 def _redact_proxy_secret(message: str, proxy: str) -> str:
     if not proxy:
         return message
@@ -318,11 +455,17 @@ def is_gofile_download_url(url: str) -> bool:
     return host == "gofile.io" or host.endswith(".gofile.io")
 
 
-def parse_download_requests(text: str, data_mount: Path = DATA_MOUNT) -> list[DownloadRequest]:
-    """Detect Gofile, Google Drive, X/Twitter, and YouTube links in user text."""
+def parse_download_requests(
+    text: str,
+    data_mount: Path = DATA_MOUNT,
+    *,
+    course_name: str | None = None,
+) -> list[DownloadRequest]:
+    """Detect Gofile, Google Drive, X/Twitter, YouTube, and Telegram links in user text."""
     dest = resolve_destination(text, data_mount=data_mount)
     x_dest = data_mount / X_DOWNLOAD_SUBDIR
     yt_dest = data_mount / YT_DOWNLOAD_SUBDIR
+    tg_dest = resolve_course_destination(course_name, data_mount=data_mount)
     requests: list[DownloadRequest] = []
     for cid in extract_gofile_ids(text):
         requests.append(DownloadRequest(kind="gofile", target=cid, dest=dest))
@@ -332,6 +475,8 @@ def parse_download_requests(text: str, data_mount: Path = DATA_MOUNT) -> list[Do
         requests.append(DownloadRequest(kind="x", target=url, dest=x_dest))
     for url in extract_yt_urls(text):
         requests.append(DownloadRequest(kind="yt", target=url, dest=yt_dest))
+    for url in extract_telegram_urls(text):
+        requests.append(DownloadRequest(kind="telegram", target=url, dest=tg_dest))
     return requests
 
 
@@ -405,6 +550,41 @@ def build_yt_ytdlp_argv(
         argv.extend(["--proxy", clean_proxy])
     argv.extend(["--", validated])
     return argv
+
+
+def build_tdl_argv(
+    tdl_bin: Path,
+    url: str,
+    dest: Path,
+    *,
+    storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
+) -> list[str]:
+    """Build a shell=False argv for tdl with conservative concurrency to avoid FloodWait."""
+    validated = validate_telegram_url(url)
+    if validated is None:
+        raise DownloadError("URL do Telegram inválida.")
+    return [
+        str(tdl_bin),
+        "--storage",
+        f"type=file,path={storage_path}",
+        "dl",
+        "-u",
+        validated,
+        "-d",
+        str(dest),
+        "--threads",
+        "2",
+        "--limit",
+        "1",
+        "--continue",
+        "--skip-same",
+    ]
+
+
+def is_tdl_session_error(message: str) -> bool:
+    """Detect missing/expired tdl login session errors."""
+    lower = message.lower()
+    return any(marker in lower for marker in _TDL_NOT_LOGGED_IN_MARKERS)
 
 
 def _format_size(num_bytes: int) -> str:
@@ -787,6 +967,78 @@ def download_x_video(
     return _collect_ytdlp_files(stdout, dest)
 
 
+def _snapshot_dir_files(dest: Path) -> dict[Path, tuple[int, int]]:
+    snap: dict[Path, tuple[int, int]] = {}
+    try:
+        for entry in dest.iterdir():
+            if entry.is_file():
+                st = entry.stat()
+                snap[entry] = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        pass
+    return snap
+
+
+def download_telegram_via_tdl(
+    url: str,
+    dest: Path,
+    *,
+    tdl_bin: Path = DEFAULT_TDL_BIN,
+    storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
+    timeout: int = TDL_DOWNLOAD_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+    on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
+) -> list[Path]:
+    """Download a Telegram message/media via tdl (shell=False, conservative concurrency)."""
+    if not tdl_bin.is_file():
+        raise DownloadError(f"Utilitário tdl não encontrado em {tdl_bin}.")
+    if not storage_path.exists():
+        raise DownloadError(
+            "Sessão do tdl não configurada ainda.\n"
+            f"Faça login no servidor gravando a sessão em {storage_path} "
+            f"(ex: tdl --storage type=file,path={storage_path} login)."
+        )
+    _make_dir(dest)
+    before = _snapshot_dir_files(dest)
+    argv = build_tdl_argv(tdl_bin, url, dest, storage_path=storage_path)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": "/tmp",
+        "XDG_CACHE_HOME": "/tmp/tdl-cache",
+        "LANG": "C.UTF-8",
+    }
+    rc, stdout, stderr = _run_cancellable_subprocess(
+        argv,
+        env=env,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_proc=on_proc,
+    )
+    if rc != 0:
+        tail = (stderr or stdout).strip()[-1000:]
+        if is_tdl_session_error(tail):
+            raise DownloadError(
+                "Sessão do tdl ausente ou expirada.\n"
+                f"Reautentique no servidor em {storage_path}:\n"
+                f"tdl --storage type=file,path={storage_path} login"
+            )
+        raise DownloadError(tail or f"tdl saiu com código {rc}")
+
+    changed: list[Path] = []
+    try:
+        for entry in sorted(dest.iterdir()):
+            if not entry.is_file():
+                continue
+            st = entry.stat()
+            prev = before.get(entry)
+            if prev is None or prev != (st.st_size, st.st_mtime_ns):
+                _set_media_permissions(entry)
+                changed.append(entry)
+    except OSError:
+        pass
+    return changed
+
+
 def download_yt_video(
     url: str,
     dest: Path,
@@ -830,6 +1082,78 @@ def download_yt_video(
     return _collect_ytdlp_files(stdout, dest)
 
 
+def _snapshot_dir_files(dest: Path) -> dict[Path, tuple[int, int]]:
+    snap: dict[Path, tuple[int, int]] = {}
+    try:
+        for entry in dest.iterdir():
+            if entry.is_file():
+                st = entry.stat()
+                snap[entry] = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        pass
+    return snap
+
+
+def download_telegram_via_tdl(
+    url: str,
+    dest: Path,
+    *,
+    tdl_bin: Path = DEFAULT_TDL_BIN,
+    storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
+    timeout: int = TDL_DOWNLOAD_TIMEOUT_SECONDS,
+    cancel_event: threading.Event | None = None,
+    on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
+) -> list[Path]:
+    """Download a Telegram message/media via tdl (shell=False, conservative concurrency)."""
+    if not tdl_bin.is_file():
+        raise DownloadError(f"Utilitário tdl não encontrado em {tdl_bin}.")
+    if not storage_path.exists():
+        raise DownloadError(
+            "Sessão do tdl não configurada ainda.\n"
+            f"Faça login no servidor gravando a sessão em {storage_path} "
+            f"(ex: tdl --storage type=file,path={storage_path} login)."
+        )
+    _make_dir(dest)
+    before = _snapshot_dir_files(dest)
+    argv = build_tdl_argv(tdl_bin, url, dest, storage_path=storage_path)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": "/tmp",
+        "XDG_CACHE_HOME": "/tmp/tdl-cache",
+        "LANG": "C.UTF-8",
+    }
+    rc, stdout, stderr = _run_cancellable_subprocess(
+        argv,
+        env=env,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        on_proc=on_proc,
+    )
+    if rc != 0:
+        tail = (stderr or stdout).strip()[-1000:]
+        if is_tdl_session_error(tail):
+            raise DownloadError(
+                "Sessão do tdl ausente ou expirada.\n"
+                f"Reautentique no servidor em {storage_path}:\n"
+                f"tdl --storage type=file,path={storage_path} login"
+            )
+        raise DownloadError(tail or f"tdl saiu com código {rc}")
+
+    changed: list[Path] = []
+    try:
+        for entry in sorted(dest.iterdir()):
+            if not entry.is_file():
+                continue
+            st = entry.stat()
+            prev = before.get(entry)
+            if prev is None or prev != (st.st_size, st.st_mtime_ns):
+                _set_media_permissions(entry)
+                changed.append(entry)
+    except OSError:
+        pass
+    return changed
+
+
 class DownloadInbox:
     """Bounded SQLite download queue drained by 1 fixed background worker thread."""
 
@@ -840,23 +1164,29 @@ class DownloadInbox:
         data_mount: Path = DATA_MOUNT,
         gdown_bin: Path = DEFAULT_GDOWN_BIN,
         ytdlp_bin: Path = DEFAULT_YTDLP_BIN,
+        tdl_bin: Path = DEFAULT_TDL_BIN,
+        tdl_storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
         ismount: Callable[[str], bool] = os.path.ismount,
         max_queued: int = MAX_QUEUED_JOBS,
         notify: Callable[[str, dict | None], int | None] | None = None,
         edit_message: Callable[[int, str, dict | None], None] | None = None,
         send_video: Callable[[Path, str], None] | None = None,
         yt_proxy: str = "",
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._state = state
         self._data_mount = data_mount
         self._gdown_bin = gdown_bin
         self._ytdlp_bin = ytdlp_bin
+        self._tdl_bin = tdl_bin
+        self._tdl_storage_path = tdl_storage_path
         self._ismount = ismount
         self._max_queued = max_queued
         self._notify = notify
         self._edit_message = edit_message
         self._send_video = send_video
         self._yt_proxy = yt_proxy.strip()
+        self._clock = clock
 
         self._wakeup = threading.Event()
         self._stop = threading.Event()
@@ -865,6 +1195,31 @@ class DownloadInbox:
         self._active_cancel = threading.Event()
         self._active_proc: subprocess.Popen[str] | None = None
         self._worker: threading.Thread | None = None
+        self._active_course: str | None = None
+        self._active_course_expires: float = 0.0
+
+    def set_active_course(self, name: str, ttl_seconds: float = ACTIVE_COURSE_TTL_SECONDS) -> tuple[str, Path]:
+        safe_name = sanitize_course_name(name, fallback="geral")
+        dest = resolve_course_destination(safe_name, data_mount=self._data_mount)
+        with self._lock:
+            self._active_course = safe_name
+            self._active_course_expires = self._clock() + max(1.0, ttl_seconds)
+        return (safe_name, dest)
+
+    def get_active_course(self) -> str | None:
+        with self._lock:
+            if self._active_course is None:
+                return None
+            if self._clock() > self._active_course_expires:
+                self._active_course = None
+                self._active_course_expires = 0.0
+                return None
+            return self._active_course
+
+    def clear_active_course(self) -> None:
+        with self._lock:
+            self._active_course = None
+            self._active_course_expires = 0.0
 
     def start(self) -> None:
         if self._state is None:
@@ -908,9 +1263,19 @@ class DownloadInbox:
     def cancel_markup(job_id: int) -> dict:
         return {"inline_keyboard": [[{"text": f"❌ Cancelar #{job_id}", "callback_data": f"dl:cancel:{job_id}"}]]}
 
-    def enqueue_from_text(self, text: str) -> tuple[str, dict | None] | None:
+    def enqueue_from_text(
+        self,
+        text: str,
+        *,
+        course_name: str | None = None,
+    ) -> tuple[str, dict | None] | None:
         """If text has supported URLs, persist jobs in SQLite and wake the single worker."""
-        requests = parse_download_requests(text, data_mount=self._data_mount)
+        effective_course = course_name if course_name is not None else self.get_active_course()
+        requests = parse_download_requests(
+            text,
+            data_mount=self._data_mount,
+            course_name=effective_course,
+        )
         if not requests:
             return None
 
@@ -939,15 +1304,26 @@ class DownloadInbox:
 
         lines: list[str] = []
         buttons: list[list[dict]] = []
-        for job_id, req in enqueued:
-            label = {
-                "gofile": "📦 Gofile",
-                "gdrive": "☁️ Google Drive",
-                "x": "🐦 Vídeo/GIF do X",
-                "yt": "▶️ Vídeo do YouTube",
-            }[req.kind]
-            lines.append(f"{label} na fila (#{job_id}) → {req.dest}")
-            buttons.append([{"text": f"❌ Cancelar #{job_id}", "callback_data": f"dl:cancel:{job_id}"}])
+        labels = {
+            "gofile": "📦 Gofile",
+            "gdrive": "☁️ Google Drive",
+            "x": "🐦 Vídeo/GIF do X",
+            "yt": "▶️ Vídeo do YouTube",
+            "telegram": "📨 Telegram (tdl)",
+        }
+        if len(enqueued) <= 5:
+            for job_id, req in enqueued:
+                lines.append(f"{labels[req.kind]} na fila (#{job_id}) → {req.dest}")
+                buttons.append([{"text": f"❌ Cancelar #{job_id}", "callback_data": f"dl:cancel:{job_id}"}])
+        else:
+            first_id = enqueued[0][0]
+            last_id = enqueued[-1][0]
+            dest_set = list(dict.fromkeys(str(req.dest) for _jid, req in enqueued))
+            dest_summary = dest_set[0] if len(dest_set) == 1 else f"{len(dest_set)} pastas"
+            lines.append(f"📥 {len(enqueued)} link(s) na fila (#{first_id}..#{last_id}) → {dest_summary}")
+            cp_url = build_copyparty_url(Path(dest_set[0]), data_mount=self._data_mount) if len(dest_set) == 1 else None
+            if cp_url:
+                lines.append(f"Acesso (Tailscale): {cp_url}")
         if rejected:
             lines.append(f"⚠️ {rejected} link(s) ignorado(s): fila cheia ({self._max_queued}).")
         lines.append("Use /fila para acompanhar. Te aviso aqui assim que terminar!")
@@ -1132,6 +1508,41 @@ class DownloadInbox:
                 _report(
                     f"✅ #{job_id} Vídeo do YouTube concluído!\n"
                     + "\n".join(summary_lines)
+                    + f"\nSalvo em {dest}",
+                    active=False,
+                )
+            elif kind == "telegram":
+                files = download_telegram_via_tdl(
+                    target,
+                    dest,
+                    tdl_bin=self._tdl_bin,
+                    storage_path=self._tdl_storage_path,
+                    cancel_event=cancel_event,
+                    on_proc=self._set_active_proc,
+                )
+                cp_dir = build_copyparty_url(dest, data_mount=self._data_mount)
+                if not files:
+                    self._state.update_download_job(job_id, status="done", result="concluído (sem novos arquivos)")
+                    cp_line = f"\nPasta (Tailscale): {cp_dir}" if cp_dir else ""
+                    _report(
+                        f"✅ #{job_id} Telegram (tdl) concluído em {dest} (nenhum arquivo novo ou já existente).{cp_line}",
+                        active=False,
+                    )
+                    return
+                summary_lines = []
+                for fpath in files[:10]:
+                    size_txt = _format_size(fpath.stat().st_size)
+                    cp_url = build_copyparty_url(fpath, data_mount=self._data_mount)
+                    entry = f"• {fpath.name} ({size_txt})"
+                    if cp_url:
+                        entry += f"\n  {cp_url}"
+                    summary_lines.append(entry)
+                self._state.update_download_job(job_id, status="done", result=f"{len(files)} arquivo(s)")
+                extra = f"\n… e mais {len(files) - 10} arquivo(s)." if len(files) > 10 else ""
+                _report(
+                    f"✅ #{job_id} Telegram (tdl) concluído ({len(files)} arquivo(s))!\n"
+                    + "\n".join(summary_lines)
+                    + extra
                     + f"\nSalvo em {dest}",
                     active=False,
                 )

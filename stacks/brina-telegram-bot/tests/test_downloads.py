@@ -7,23 +7,35 @@ import tempfile
 import unittest
 
 from downloads import (
+    DEFAULT_TDL_BIN,
+    DEFAULT_TDL_STORAGE_PATH,
+    DownloadError,
     DownloadInbox,
+    MAX_QUEUED_JOBS,
     X_VIDEO_FORMAT,
     YT_VIDEO_FORMAT,
     build_copyparty_url,
     build_gdown_argv,
+    build_tdl_argv,
     build_yt_ytdlp_argv,
     build_ytdlp_argv,
+    download_telegram_via_tdl,
     extract_gdrive_urls,
     extract_gofile_ids,
+    extract_telegram_urls,
     extract_x_urls,
     extract_yt_urls,
     is_geo_block_error,
     is_gofile_download_url,
+    is_tdl_session_error,
+    parse_course_command,
     parse_download_requests,
+    resolve_course_destination,
     resolve_destination,
+    sanitize_course_name,
     sanitize_filename,
     validate_gdrive_url,
+    validate_telegram_url,
     validate_x_url,
     validate_yt_url,
 )
@@ -282,8 +294,161 @@ class TestDownloads(unittest.TestCase):
             build_copyparty_url(Path("/srv/dados/midia/filmes")),
             "https://files.home.gabrielbrina.com.br/filmes/",
         )
+        self.assertEqual(
+            build_copyparty_url(Path("/srv/dados/midia/cursos/Python 2026/Aula 01.mp4")),
+            "https://files.home.gabrielbrina.com.br/cursos/Python%202026/Aula%2001.mp4",
+        )
+        self.assertEqual(
+            build_copyparty_url(Path("/srv/dados/midia/cursos/geral")),
+            "https://files.home.gabrielbrina.com.br/cursos/geral",
+        )
         self.assertIsNone(build_copyparty_url(Path("/etc/passwd")))
         self.assertIsNone(build_copyparty_url(Path("/srv/dados/outro/secret.txt")))
+
+    def test_validate_and_extract_telegram_urls(self) -> None:
+        self.assertEqual(
+            validate_telegram_url("https://t.me/c/1234567890/42"),
+            "https://t.me/c/1234567890/42",
+        )
+        self.assertEqual(
+            validate_telegram_url("https://t.me/c/1234567890/42?single"),
+            "https://t.me/c/1234567890/42?single",
+        )
+        self.assertEqual(
+            validate_telegram_url("https://t.me/c/1234567890/10/42."),
+            "https://t.me/c/1234567890/10/42",
+        )
+        self.assertEqual(
+            validate_telegram_url("http://www.t.me/meu_canal/99)"),
+            "https://t.me/meu_canal/99",
+        )
+        self.assertEqual(
+            extract_telegram_urls(
+                "https://t.me/c/111/1\n"
+                "https://t.me/c/111/2?single\n"
+                "https://t.me/c/111/1\n"
+                "https://t.me/c/111/5/20\n"
+                "https://t.me/curso_publico/7"
+            ),
+            [
+                "https://t.me/c/111/1",
+                "https://t.me/c/111/2?single",
+                "https://t.me/c/111/5/20",
+                "https://t.me/curso_publico/7",
+            ],
+        )
+        for bad in (
+            "https://evil-t.me/c/123/4",
+            "https://t.me.evil.com/c/123/4",
+            "https://user:pass@t.me/c/123/4",
+            "https://t.me/c/abc/4",
+            "https://t.me/c/123/",
+            "https://t.me/joinchat/12345",
+            "ftp://t.me/c/123/4",
+            "-u https://t.me/c/123/4",
+        ):
+            self.assertIsNone(validate_telegram_url(bad), msg=f"should reject {bad}")
+
+    def test_sanitize_course_name_and_traversal_rejection(self) -> None:
+        self.assertEqual(sanitize_course_name("Python Avançado 2026"), "Python Avançado 2026")
+        self.assertEqual(sanitize_course_name("  Rust-101_Bootcamp  "), "Rust-101_Bootcamp")
+        self.assertEqual(sanitize_course_name("../../etc/passwd"), "geral")
+        self.assertEqual(sanitize_course_name("..\\secret"), "geral")
+        self.assertEqual(sanitize_course_name("a/b"), "geral")
+        self.assertEqual(sanitize_course_name("..."), "geral")
+        self.assertEqual(sanitize_course_name("   "), "geral")
+        self.assertEqual(sanitize_course_name(None), "geral")
+        self.assertEqual(
+            resolve_course_destination("../../etc", data_mount=Path("/srv/dados")),
+            Path("/srv/dados/midia/cursos/geral"),
+        )
+        self.assertEqual(
+            resolve_course_destination("Linux Server", data_mount=Path("/srv/dados")),
+            Path("/srv/dados/midia/cursos/Linux Server"),
+        )
+
+    def test_parse_course_command(self) -> None:
+        name, links = parse_course_command("Python 2026\nhttps://t.me/c/123/1\nhttps://t.me/c/123/2")
+        self.assertEqual(name, "Python 2026")
+        self.assertEqual(extract_telegram_urls(links), ["https://t.me/c/123/1", "https://t.me/c/123/2"])
+
+        name2, links2 = parse_course_command("Docker https://t.me/c/999/5")
+        self.assertEqual(name2, "Docker")
+        self.assertEqual(extract_telegram_urls(links2), ["https://t.me/c/999/5"])
+
+        name3, links3 = parse_course_command("Rust Básico")
+        self.assertEqual(name3, "Rust Básico")
+        self.assertEqual(links3, "")
+
+    def test_build_tdl_argv_and_session_error(self) -> None:
+        dest = Path("/srv/dados/midia/cursos/Python")
+        argv = build_tdl_argv(
+            DEFAULT_TDL_BIN,
+            "https://t.me/c/123456/78?single",
+            dest,
+            storage_path=DEFAULT_TDL_STORAGE_PATH,
+        )
+        self.assertEqual(
+            argv,
+            [
+                "/usr/local/bin/tdl",
+                "--storage",
+                "type=file,path=/var/lib/brina-telegram-bot/tdl",
+                "dl",
+                "-u",
+                "https://t.me/c/123456/78?single",
+                "-d",
+                "/srv/dados/midia/cursos/Python",
+                "--threads",
+                "2",
+                "--limit",
+                "1",
+                "--continue",
+                "--skip-same",
+            ],
+        )
+        self.assertTrue(is_tdl_session_error("Error: user is not logged in"))
+        self.assertTrue(is_tdl_session_error("AUTH_KEY_UNREGISTERED"))
+        self.assertFalse(is_tdl_session_error("connection reset by peer"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "tdl"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            missing_storage = Path(tmp) / "no-session"
+            with self.assertRaises(DownloadError) as ctx:
+                download_telegram_via_tdl(
+                    "https://t.me/c/123/4",
+                    Path(tmp) / "out",
+                    tdl_bin=fake_bin,
+                    storage_path=missing_storage,
+                )
+            self.assertIn("Sessão do tdl não configurada", str(ctx.exception))
+
+    def test_batch_telegram_queue_limit_and_active_course(self) -> None:
+        self.assertEqual(MAX_QUEUED_JOBS, 50)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            inbox = DownloadInbox(state=store, ismount=lambda _p: True)
+            name, dest = inbox.set_active_course("Curso Python")
+            self.assertEqual(name, "Curso Python")
+            self.assertEqual(dest, Path("/srv/dados/midia/cursos/Curso Python"))
+
+            urls = "\n".join(f"https://t.me/c/123456/{i}" for i in range(1, 26))
+            enq = inbox.enqueue_from_text(urls)
+            self.assertIsNotNone(enq)
+            assert enq is not None
+            reply, markup = enq
+            self.assertIn("25 link(s) na fila", reply)
+            self.assertIn("https://files.home.gabrielbrina.com.br/cursos/Curso%20Python", reply)
+            self.assertIsNone(markup)
+
+            jobs = store.list_download_jobs(limit=5)
+            self.assertEqual(len(jobs), 25)
+            self.assertEqual(jobs[0]["kind"], "telegram")
+            self.assertEqual(jobs[0]["dest"], "/srv/dados/midia/cursos/Curso Python")
+
+            inbox.clear_active_course()
+            self.assertIsNone(inbox.get_active_course())
 
 
 if __name__ == "__main__":

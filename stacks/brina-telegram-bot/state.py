@@ -373,7 +373,7 @@ class StateStore:
         url: str,
         dest: str,
         *,
-        max_queued: int = 10,
+        max_queued: int = 50,
     ) -> int | None:
         now = self._clock()
         conn = self._connect()

@@ -89,12 +89,14 @@ HELP_TEXT = (
     "/nota <texto> — nota rápida no SilverBullet (Inbox/YYYY-MM-DD.md)\n"
     "/salvar <URL> [domingo] — salvar link no Readeck (tag domingo opcional)\n"
     "/gasto <valor> <descrição> — registrar gasto no ezBookkeeping (com confirmação)\n"
+    "/curso <nome> [links...] — define pasta ou baixa lista de links t.me/c/... em /srv/dados/midia/cursos/<nome>\n"
     "/go <texto> — perguntar ao OpenCode Go (quando ativado)\n"
     "/help — esta ajuda\n"
     "Links:\n"
     "• Gofile ou Google Drive → /srv/dados/midia/filmes (adicione 'série' para /srv/dados/midia/series)\n"
     "• X / Twitter (x.com, twitter.com, fxtwitter.com, vxtwitter.com) → /srv/dados/compartilhado/telegram/x\n"
-    "• YouTube (youtube.com/watch, youtu.be, shorts, m.youtube.com) → /srv/dados/compartilhado/telegram/yt"
+    "• YouTube (youtube.com/watch, youtu.be, shorts, m.youtube.com) → /srv/dados/compartilhado/telegram/yt\n"
+    "• Telegram (t.me/c/<canal>/<msg> ou t.me/<user>/<msg>) → /srv/dados/midia/cursos/<nome|geral> (via tdl)"
 )
 
 
@@ -950,7 +952,7 @@ class CommandHandler:
             return ("📥 Fila de downloads indisponível.", None)
         jobs = self._state.list_download_jobs(limit=5)
         if not jobs:
-            return ("📥 Fila vazia. Envie um link do Gofile, Google Drive, X ou YouTube!", None)
+            return ("📥 Fila vazia. Envie um link do Gofile, Google Drive, X, YouTube ou t.me/c/...", None)
         icons = {
             "queued": "🕒",
             "running": "⏳",

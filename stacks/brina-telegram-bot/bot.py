@@ -10,7 +10,7 @@ import time
 
 from commands import CommandHandler, resolve_sunday_edition_file
 from config import Config, ConfigError
-from downloads import DownloadInbox
+from downloads import DownloadInbox, build_copyparty_url, extract_telegram_urls, parse_course_command
 from opencode_go import OpenCodeGoClient
 from state import StateStore
 from telegram_api import (
@@ -27,6 +27,41 @@ def _handle_signal(signum: int, _frame: object) -> None:
     global _RUNNING
     _RUNNING = False
     logging.info("Received signal %s; shutting down gracefully.", signum)
+
+
+def _handle_curso_command(text: str, inbox: DownloadInbox) -> tuple[str, dict | None]:
+    parts = text.strip().split(maxsplit=1)
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if not arg:
+        active = inbox.get_active_course()
+        active_line = f"\nPasta ativa atual: {active}" if active else ""
+        return (
+            "Uso: /curso <Nome da Pasta> + lista de links t.me/c/...\n"
+            "Ou envie /curso <Nome> agora e cole os links na próxima mensagem.\n"
+            "Para limpar a pasta ativa: /curso sair"
+            f"{active_line}",
+            None,
+        )
+    if arg.lower() in ("sair", "limpar", "clear", "off", "reset"):
+        inbox.clear_active_course()
+        return ("Pasta de curso ativa limpa. Próximos links t.me vão para 'geral'.", None)
+
+    course_name, links_text = parse_course_command(arg)
+    if links_text and extract_telegram_urls(links_text):
+        effective = course_name or inbox.get_active_course() or "geral"
+        enqueued = inbox.enqueue_from_text(links_text, course_name=effective)
+        if enqueued is not None:
+            return enqueued
+    safe_name, dest = inbox.set_active_course(course_name or arg)
+    cp_url = build_copyparty_url(dest)
+    cp_line = f"\nAcesso (Tailscale): {cp_url}" if cp_url else ""
+    return (
+        f"📚 Pasta de curso ativa: {safe_name}\n"
+        f"Destino: {dest}{cp_line}\n"
+        "Cole agora os links t.me/c/... (pode mandar vários na mesma mensagem!).\n"
+        "Válido por 1h ou até usar /curso sair.",
+        None,
+    )
 
 
 def _handle_callback(
@@ -173,17 +208,32 @@ def run_bot(config: Config) -> int:
 
                 try:
                     if msg.text.startswith("/"):
-                        reply, markup = handler.handle_with_markup(msg.text)
-                        telegram.send_message(msg.chat_id, reply, reply_markup=markup)
+                        first_tok = msg.text.strip().split(maxsplit=1)[0].split("@", 1)[0].lower()
+                        if first_tok == "/curso":
+                            reply, markup = _handle_curso_command(msg.text, inbox)
+                            sent_id = telegram.send_message(msg.chat_id, reply, reply_markup=markup)
+                            if sent_id is not None and markup is not None:
+                                active = [
+                                    j for j in state.list_download_jobs(limit=1)
+                                    if j.get("message_id") is None and j.get("status") in ("queued", "running")
+                                ]
+                                if len(active) == 1:
+                                    state.set_download_job_message_id(int(active[0]["id"]), sent_id)
+                        else:
+                            reply, markup = handler.handle_with_markup(msg.text)
+                            telegram.send_message(msg.chat_id, reply, reply_markup=markup)
                     else:
                         enqueued = inbox.enqueue_from_text(msg.text)
                         if enqueued is not None:
                             reply, markup = enqueued
                             sent_id = telegram.send_message(msg.chat_id, reply, reply_markup=markup)
                             if sent_id is not None:
-                                for job in state.list_download_jobs(limit=1):
-                                    if job.get("message_id") is None and job.get("status") in ("queued", "running"):
-                                        state.set_download_job_message_id(int(job["id"]), sent_id)
+                                active = [
+                                    j for j in state.list_download_jobs(limit=1)
+                                    if j.get("message_id") is None and j.get("status") in ("queued", "running")
+                                ]
+                                if len(active) == 1:
+                                    state.set_download_job_message_id(int(active[0]["id"]), sent_id)
                         else:
                             reply, markup = handler.handle_with_markup(msg.text)
                             telegram.send_message(msg.chat_id, reply, reply_markup=markup)
