@@ -67,6 +67,25 @@ class TestSendAlert(unittest.TestCase):
             self.assertEqual(send_alert_event("test", env=env, client_factory=factory, clock=lambda: now + 62), 0)
             self.assertEqual(len(sent), 3)
 
+    def test_cpu_hot_includes_live_temperature_from_status_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            token = Path(tmp) / "telegram.token"
+            token.write_text("tg-dummy", encoding="utf-8")
+            status = Path(tmp) / "status.json"
+            status.write_text('{"cpu_c": 89.0, "healthy": false}', encoding="utf-8")
+            db = Path(tmp) / "state.db"
+            env = {
+                "ALLOWED_TELEGRAM_CHAT_ID": "123456789",
+                "TELEGRAM_TOKEN_FILE": str(token),
+                "STATE_DB_PATH": str(db),
+                "HEALTH_STATUS_PATH": str(status),
+            }
+            sent: list[tuple[int, str]] = []
+            rc = send_alert_event("cpu-hot", env=env, client_factory=lambda _t, _to: _FakeClient(sent))
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(sent), 1)
+            self.assertIn("89.0°C", sent[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()

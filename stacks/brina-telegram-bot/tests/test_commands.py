@@ -476,6 +476,7 @@ class TestCommands(unittest.TestCase):
             "oraculo",
             "correio",
             "cinema",
+            "atualizar",
             "sussurro",
             "rota",
             "livros",

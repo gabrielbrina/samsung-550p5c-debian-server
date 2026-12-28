@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 import sys
 import time
 from typing import Callable, Mapping
@@ -27,6 +29,33 @@ ALERT_MESSAGES: dict[str, str] = {
 }
 
 ALLOWED_EVENTS = frozenset(ALERT_MESSAGES.keys())
+
+
+def _read_live_cpu_temp_c(health_status_path: Path) -> float | None:
+    """Read current CPU temperature from watchdog status.json (fail-safe)."""
+    try:
+        raw = health_status_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            val = data.get("cpu_c")
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _format_alert_message(clean_event: str, health_status_path: Path) -> str:
+    base = ALERT_MESSAGES[clean_event]
+    if clean_event == "cpu-hot":
+        temp_c = _read_live_cpu_temp_c(health_status_path)
+        if temp_c is not None:
+            return f"[ALERTA] cpu-hot: CPU a {temp_c:.1f}°C (acima do limite configurado). Verifique /saude."
+    elif clean_event == "health-recovered":
+        temp_c = _read_live_cpu_temp_c(health_status_path)
+        if temp_c is not None:
+            return f"[OK] health-recovered: saúde do servidor voltou ao normal (CPU {temp_c:.1f}°C)."
+    return base
 
 
 def send_alert_event(
@@ -62,7 +91,7 @@ def send_alert_event(
         sys.stderr.write(f"Alert {clean_event!r} suppressed by dedup window ({config.alert_dedup_seconds}s)\n")
         return 0
 
-    message = ALERT_MESSAGES[clean_event]
+    message = _format_alert_message(clean_event, config.health_status_path)
     try:
         client = client_factory(config.telegram_token, config.http_timeout_seconds)
         client.send_message(config.allowed_chat_id, message)

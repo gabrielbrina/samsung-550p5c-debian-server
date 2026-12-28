@@ -131,6 +131,7 @@ HELP_TEXT = (
     "/fila — downloads ativos e recentes\n"
     "/repetir <id> — reinicia um job que falhou ou foi cancelado (alias /retry)\n"
     "/cinema [max_min] — roleta BRINAFLIX (3 filmes, ex: /cinema 95)\n"
+    "/atualizar — dispara scan da biblioteca do BRINAFLIX (Jellyfin)\n"
     "/sussurro — últimas 4 falas do filme/série em reprodução no Jellyfin\n"
     "/rota — diagnóstico Tailscale (Direct vs DERP relay)\n"
     "/status — serviços essenciais e endpoints locais\n"
@@ -180,6 +181,7 @@ BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "oraculo", "description": "Oráculo de papel (previsões de livros)"},
     {"command": "correio", "description": "Correio assíncrono (surface/thinkpad)"},
     {"command": "cinema", "description": "Roleta BRINAFLIX (3 filmes)"},
+    {"command": "atualizar", "description": "Atualizar biblioteca do BRINAFLIX (Jellyfin)"},
     {"command": "sussurro", "description": "Últimas 4 falas da legenda no Jellyfin"},
     {"command": "rota", "description": "Diagnóstico Tailscale (Direct vs DERP)"},
     {"command": "livros", "description": "BrinaBooks, BookOrbit e snapshot diário"},
@@ -209,7 +211,8 @@ PANEL_MARKUP: dict[str, Any] = {
             {"text": "👂 Sussurro", "callback_data": "panel:sussurro"},
         ],
         [
-            {"text": "🔄 Atualizar", "callback_data": "panel:home"},
+            {"text": "🔄 Atualizar Painel", "callback_data": "panel:home"},
+            {"text": "🎞️ Atualizar Lib", "callback_data": "jellyfin:refresh"},
         ],
         [
             {"text": "🏠 BRINA Home", "url": "https://home.gabrielbrina.com.br/"},
@@ -545,6 +548,28 @@ def default_jellyfin_sessions(
     if not isinstance(payload, list):
         return None
     return [item for item in payload if isinstance(item, dict)]
+
+
+def default_jellyfin_refresh(api_key: str, timeout: int = 8) -> tuple[bool, str]:
+    """Trigger a local Jellyfin library scan via POST /Library/Refresh."""
+    if not api_key:
+        return (False, "API key ausente")
+    conn = http.client.HTTPConnection(JELLYFIN_HOST, JELLYFIN_PORT, timeout=timeout)
+    try:
+        conn.request(
+            "POST",
+            "/Library/Refresh",
+            headers={"X-Emby-Token": api_key, "Accept": "application/json"},
+        )
+        resp = conn.getresponse()
+        resp.read(1024)
+        if resp.status in (200, 202, 204):
+            return (True, f"HTTP {resp.status}")
+        return (False, f"HTTP {resp.status}")
+    except (OSError, http.client.HTTPException) as exc:
+        return (False, type(exc).__name__)
+    finally:
+        conn.close()
 
 
 def _extract_position_ticks(session: dict[str, Any]) -> float | None:
@@ -1304,6 +1329,7 @@ class CommandHandler:
         tdl_storage_path: Path = DEFAULT_TDL_STORAGE_PATH,
         jellyfin_movies: Callable[[str, int | None, int], list[dict[str, Any]] | None] = default_jellyfin_movies,
         jellyfin_sessions: Callable[[str, int], list[dict[str, Any]] | None] = default_jellyfin_sessions,
+        jellyfin_refresh: Callable[[str, int], tuple[bool, str]] = default_jellyfin_refresh,
         tailscale_status: Callable[[int], dict[str, Any] | None] = default_tailscale_status,
         readeck_save: Callable[[str, list[str], str, int], tuple[bool, str]] = default_readeck_save,
         ezbookkeeping_add: Callable[[int, str, str, int], tuple[bool, str]] = default_ezbookkeeping_add,
@@ -1324,6 +1350,7 @@ class CommandHandler:
         self._tdl_storage_path = tdl_storage_path
         self._jellyfin_movies = jellyfin_movies
         self._jellyfin_sessions = jellyfin_sessions
+        self._jellyfin_refresh = jellyfin_refresh
         self._tailscale_status = tailscale_status
         self._readeck_save = readeck_save
         self._ezbookkeeping_add = ezbookkeeping_add
@@ -1393,6 +1420,8 @@ class CommandHandler:
             return self.cmd_fila()
         if raw_cmd == "/cinema":
             return self.cmd_cinema(arg)
+        if raw_cmd in ("/atualizar", "/scan", "/lib"):
+            return self.cmd_atualizar()
         if raw_cmd == "/sussurro":
             return self.cmd_sussurro()
         if raw_cmd == "/rota":
@@ -1552,6 +1581,19 @@ class CommandHandler:
 
         lines.append(f"- Acesso: {BRINAFLIX_URL}")
         return ("\n".join(lines), markup)
+
+    def cmd_atualizar(self) -> tuple[str, dict[str, Any] | None]:
+        api_key = getattr(self._config, "jellyfin_api_key", "") or ""
+        if not api_key:
+            return (f"⚠️ {JELLYFIN_SETUP_HINT}", None)
+        ok, detail = self._jellyfin_refresh(api_key, min(self._config.http_timeout_seconds, 10))
+        if ok:
+            return (
+                "🎞️ Scan da biblioteca do BRINAFLIX iniciado!\n"
+                f"Acesse: {BRINAFLIX_URL}",
+                None,
+            )
+        return (f"❌ Falha ao atualizar biblioteca do BRINAFLIX ({detail}).", None)
 
     def cmd_sussurro(self) -> tuple[str, dict[str, Any] | None]:
         """Return the last 4 subtitle cues from the active Jellyfin playback session."""

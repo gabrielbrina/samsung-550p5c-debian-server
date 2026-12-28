@@ -189,6 +189,13 @@ def _handle_callback(
         telegram.edit_message_text(chat_id, message_id, text, reply_markup=markup)
         return
 
+    if cb_data == "jellyfin:refresh":
+        reply, _markup = handler.cmd_atualizar()
+        toast = reply.splitlines()[0][:180] if reply else "Scan solicitado."
+        telegram.answer_callback_query(callback_query_id, toast)
+        telegram.send_message(chat_id, reply)
+        return
+
     if cb_data.startswith("quiz:"):
         toast, text, markup = handler.handle_quiz_callback(cb_data)
         telegram.answer_callback_query(callback_query_id, toast)
