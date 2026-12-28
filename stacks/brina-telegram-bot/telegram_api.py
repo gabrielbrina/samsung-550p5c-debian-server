@@ -65,6 +65,16 @@ class AuthorizedCallback:
     data: str
 
 
+@dataclass(frozen=True)
+class AuthorizedMediaCommand:
+    update_id: int
+    chat_id: int
+    from_id: int
+    kind: str  # "photo" or "voice"
+    file_id: str
+    caption: str
+
+
 def authorize_callback_query(update: Any, allowed_chat_id: int) -> AuthorizedCallback | None:
     """Strictly validate a Telegram callback_query update (fail-closed)."""
     if not isinstance(update, dict):
@@ -157,6 +167,81 @@ def authorize_update(update: Any, allowed_chat_id: int) -> AuthorizedMessage | N
         from_id=from_id,
         text=stripped,
     )
+
+
+_MEDIA_ALWAYS_FORBIDDEN = frozenset(
+    {
+        "forward_origin",
+        "forward_from",
+        "forward_from_chat",
+        "forward_date",
+        "edit_date",
+        "media_group_id",
+        "via_bot",
+    }
+)
+
+
+def authorize_media_command(update: Any, allowed_chat_id: int) -> AuthorizedMediaCommand | None:
+    """Strictly authorize a photo (/oraculo) or voice (/correio) command from allowed_chat_id."""
+    if not isinstance(update, dict):
+        return None
+    update_id = update.get("update_id")
+    if type(update_id) is not int:
+        return None
+    message = update.get("message")
+    if not isinstance(message, dict):
+        return None
+    if any(k in message for k in _MEDIA_ALWAYS_FORBIDDEN):
+        return None
+
+    chat = message.get("chat")
+    sender = message.get("from")
+    if not isinstance(chat, dict) or not isinstance(sender, dict):
+        return None
+    if chat.get("type") != "private":
+        return None
+    chat_id = chat.get("id")
+    from_id = sender.get("id")
+    if type(chat_id) is not int or type(from_id) is not int:
+        return None
+    if sender.get("is_bot") is not False:
+        return None
+    if chat_id != allowed_chat_id or from_id != allowed_chat_id:
+        return None
+
+    caption = message.get("caption")
+    if not isinstance(caption, str):
+        return None
+    stripped = caption.strip()
+    if not stripped.startswith("/"):
+        return None
+    first_tok = stripped.split(maxsplit=1)[0].split("@", 1)[0].lower()
+
+    if first_tok == "/oraculo" and isinstance(message.get("photo"), list) and message["photo"]:
+        best = message["photo"][-1]
+        file_id = best.get("file_id") if isinstance(best, dict) else None
+        if isinstance(file_id, str) and file_id.strip():
+            return AuthorizedMediaCommand(
+                update_id=update_id,
+                chat_id=chat_id,
+                from_id=from_id,
+                kind="photo",
+                file_id=file_id.strip(),
+                caption=stripped,
+            )
+    if first_tok == "/correio" and isinstance(message.get("voice"), dict):
+        file_id = message["voice"].get("file_id")
+        if isinstance(file_id, str) and file_id.strip():
+            return AuthorizedMediaCommand(
+                update_id=update_id,
+                chat_id=chat_id,
+                from_id=from_id,
+                kind="voice",
+                file_id=file_id.strip(),
+                caption=stripped,
+            )
+    return None
 
 
 def split_telegram_text(text: str, limit: int = MAX_MESSAGE_LENGTH) -> list[str]:
@@ -321,6 +406,28 @@ class TelegramClient:
             text,
             reply_markup={"remove_keyboard": True},
         )
+
+    def send_photo_id(
+        self,
+        chat_id: int,
+        file_id: str,
+        caption: str = "",
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> int | None:
+        """Send a photo referenced by Telegram file_id."""
+        payload: dict[str, Any] = {
+            "chat_id": int(chat_id),
+            "photo": file_id,
+        }
+        if caption:
+            payload["caption"] = caption[:1000]
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        res = self._call("sendPhoto", payload)
+        if isinstance(res, dict) and type(res.get("message_id")) is int:
+            return res["message_id"]
+        return None
 
     def _send_multipart_file(
         self,

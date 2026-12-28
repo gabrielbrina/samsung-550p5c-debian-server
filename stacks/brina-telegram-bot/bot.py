@@ -28,6 +28,7 @@ from telegram_api import (
     TelegramAPIError,
     TelegramClient,
     authorize_callback_query,
+    authorize_media_command,
     authorize_update,
 )
 
@@ -186,6 +187,28 @@ def _handle_callback(
         text, markup = handler.cmd_sussurro()
         telegram.answer_callback_query(callback_query_id, "Falas atualizadas!")
         telegram.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+        return
+
+    if cb_data.startswith("quiz:"):
+        toast, text, markup = handler.handle_quiz_callback(cb_data)
+        telegram.answer_callback_query(callback_query_id, toast)
+        telegram.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+        return
+
+    if cb_data.startswith("oracle:unseal:"):
+        raw_id = cb_data.split(":", 2)[2].strip()
+        if raw_id.isascii() and raw_id.isdigit():
+            res = handler.unseal_oraculo(int(raw_id))
+            if res is None:
+                telegram.answer_callback_query(callback_query_id, "Previsão não encontrada.")
+                return
+            telegram.answer_callback_query(
+                callback_query_id,
+                "Já revelada antes." if res.already_unsealed else "Previsão revelada! 🔓",
+            )
+            telegram.send_photo_id(chat_id, res.file_id, caption=res.text)
+            return
+        telegram.answer_callback_query(callback_query_id, "ID inválido.")
         return
 
     if cb_data.startswith("sunday:"):
@@ -408,6 +431,18 @@ def run_bot(config: Config) -> int:
 
                 msg = authorize_update(update, config.allowed_chat_id)
                 if msg is None:
+                    media_cmd = authorize_media_command(update, config.allowed_chat_id)
+                    if media_cmd is not None:
+                        try:
+                            if media_cmd.kind == "photo":
+                                reply, markup = handler.seal_oraculo_photo(media_cmd.caption, media_cmd.file_id)
+                            else:
+                                reply, markup = handler.seal_correio_voice(media_cmd.caption, media_cmd.file_id)
+                            telegram.send_message(media_cmd.chat_id, reply, reply_markup=markup)
+                        except TelegramAPIError as exc:
+                            logging.warning("Failed to handle media command: %s", exc)
+                        except Exception as exc:
+                            logging.error("Media command error: %s", type(exc).__name__)
                     # Silent drop on unauthorized/disallowed traffic.
                     continue
 

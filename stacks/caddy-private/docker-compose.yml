@@ -52,6 +52,12 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - type: bind
+        source: /srv/local/maestro
+        target: /srv/local/maestro
+        read_only: true
+        bind:
+          create_host_path: false
     logging:
       driver: local
       options:

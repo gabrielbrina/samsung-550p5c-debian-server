@@ -31,8 +31,33 @@ from downloads import (
     search_local_upload_files,
 )
 from opencode_go import OpenCodeGoClient
+import oracle
 import os
+import quiz_game
+import sys
 import tempfile
+
+
+def _load_city_mail_module() -> Any | None:
+    try:
+        import city_mail  # type: ignore[import-not-found]
+        return city_mail
+    except ImportError:
+        pass
+    for candidate in (
+        Path(__file__).resolve().parent.parent / "city-mail",
+        Path("/opt/city-mail"),
+    ):
+        if (candidate / "city_mail.py").is_file():
+            s = str(candidate)
+            if s not in sys.path:
+                sys.path.insert(0, s)
+            try:
+                import city_mail  # type: ignore[import-not-found]
+                return city_mail
+            except ImportError:
+                return None
+    return None
 
 SUNDAY_EDITION_DIR = Path("/srv/dados/compartilhado/kindle/sunday-edition")
 SUNDAY_STEM_RE = re.compile(r"^BRINA-Sunday-\d{4}-\d{2}-\d{2}$")
@@ -123,6 +148,9 @@ HELP_TEXT = (
     "/buscar <termo> — busca tópicos no catálogo local (zero API Telegram)\n"
     "/continuar — progresso de estudos dos checklists em SilverBullet\n"
     "/enviar <termo> — envia arquivo local (≤2 GiB) para Mensagens Salvas via tdl up\n"
+    "/jogo — Quem escreveu isso? (quiz com seus destaques e notas)\n"
+    "/oraculo — previsões em papel seladas (envie foto com legenda /oraculo <livro>)\n"
+    "/correio <surface|thinkpad> <msg> — carta assíncrona (texto ou áudio) entre cidades\n"
     "/limpar — remove teclado antigo fixo do chat\n"
     "/go <texto> — perguntar ao OpenCode Go (quando ativado)\n"
     "/help — esta ajuda\n"
@@ -148,6 +176,9 @@ BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "buscar", "description": "Buscar tópicos no catálogo local"},
     {"command": "continuar", "description": "Continuar curso pelo checklist SilverBullet"},
     {"command": "enviar", "description": "Enviar arquivo local (≤2 GiB) p/ Salvas"},
+    {"command": "jogo", "description": "Quiz: Quem escreveu isso?"},
+    {"command": "oraculo", "description": "Oráculo de papel (previsões de livros)"},
+    {"command": "correio", "description": "Correio assíncrono (surface/thinkpad)"},
     {"command": "cinema", "description": "Roleta BRINAFLIX (3 filmes)"},
     {"command": "sussurro", "description": "Últimas 4 falas da legenda no Jellyfin"},
     {"command": "rota", "description": "Diagnóstico Tailscale (Direct vs DERP)"},
@@ -1348,6 +1379,12 @@ class CommandHandler:
             return self.cmd_continuar()
         if raw_cmd == "/enviar":
             return self.cmd_enviar(arg)
+        if raw_cmd == "/jogo":
+            return self.cmd_jogo()
+        if raw_cmd == "/oraculo":
+            return self.cmd_oraculo(arg)
+        if raw_cmd == "/correio":
+            return self.cmd_correio(arg)
         if raw_cmd == "/painel":
             return self.cmd_painel()
         if raw_cmd == "/hoje":
@@ -2062,3 +2099,148 @@ class CommandHandler:
                 ]
             )
         return ("\n".join(lines), {"inline_keyboard": buttons} if buttons else None)
+
+    def _state_dir(self) -> Path:
+        return Path(self._config.state_db_path).parent
+
+    def _city_mail_db_path(self) -> Path:
+        env = os.environ.get("CITY_MAIL_DB_PATH", "").strip()
+        if env:
+            return Path(env)
+        default_dir = Path("/var/lib/brina-city-mail")
+        if default_dir.is_dir() and os.access(default_dir, os.W_OK):
+            return default_dir / "city_mail.db"
+        return self._state_dir() / "city_mail.db"
+
+    def cmd_jogo(self) -> tuple[str, dict[str, Any] | None]:
+        game = quiz_game.QuizGame(
+            silverbullet_dir=getattr(self._config, "silverbullet_space_dir", Path("/srv/local/silverbullet/space")),
+            db_path=self._state_dir() / "quiz_game.db",
+            opencode_client=self._opencode,
+            opencode_enabled=bool(self._opencode),
+            rng=self._rng,
+            clock=self._clock,
+        )
+        res = game.start_round()
+        return (str(res.get("text", "Erro ao iniciar rodada.")), res.get("reply_markup"))
+
+    def handle_quiz_callback(self, cb_data: str) -> tuple[str, str, dict[str, Any] | None]:
+        if cb_data == "quiz:new":
+            text, markup = self.cmd_jogo()
+            return ("Nova rodada!", text, markup)
+        parts = cb_data.split(":", 2)
+        if len(parts) != 3:
+            return ("Ação inválida.", "Ação inválida.", None)
+        _, round_id, choice = parts
+        game = quiz_game.QuizGame(
+            silverbullet_dir=getattr(self._config, "silverbullet_space_dir", Path("/srv/local/silverbullet/space")),
+            db_path=self._state_dir() / "quiz_game.db",
+            opencode_client=self._opencode,
+            opencode_enabled=bool(self._opencode),
+            rng=self._rng,
+            clock=self._clock,
+        )
+        res = game.answer_round(round_id, choice)
+        toast = "Acertou! 🎯" if res.get("correct") else "Resposta registrada!"
+        return (toast, str(res.get("text", "")), res.get("reply_markup"))
+
+    def cmd_oraculo(self, arg: str = "") -> tuple[str, dict[str, Any] | None]:
+        clean = arg.strip()
+        if clean and clean.lower() not in ("listar", "lista", "list"):
+            return (
+                "🔮 Oráculo de papel\n"
+                "Envie uma foto da sua anotação com legenda:\n"
+                "/oraculo <Nome do Livro> | <nota opcional>\n\n"
+                "Para ver previsões seladas, use /oraculo.",
+                None,
+            )
+        store = oracle.OracleStore(self._state_dir() / "oracle.db", clock=self._clock)
+        sealed = store.list_sealed(limit=10)
+        text = oracle.format_sealed_list(sealed, now=self._clock())
+        if not sealed:
+            text += "\n\nEnvie uma foto com legenda /oraculo <Nome do Livro> para selar uma previsão."
+            return (text, None)
+        buttons = [
+            [
+                {
+                    "text": f"🔓 #{p.id} · {p.book_title[:28]}",
+                    "callback_data": f"oracle:unseal:{p.id}",
+                }
+            ]
+            for p in sealed
+        ]
+        return (text, {"inline_keyboard": buttons})
+
+    def seal_oraculo_photo(self, caption: str, file_id: str) -> tuple[str, dict[str, Any] | None]:
+        parts = caption.strip().split(maxsplit=1)
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if not rest:
+            return ("Uso na legenda da foto: /oraculo <Nome do Livro> | <nota opcional>", None)
+        if "|" in rest:
+            title, note = (seg.strip() for seg in rest.split("|", 1))
+        else:
+            title, note = rest, ""
+        store = oracle.OracleStore(self._state_dir() / "oracle.db", clock=self._clock)
+        try:
+            pred = store.seal_prediction(title, file_id, note)
+        except ValueError as exc:
+            return (f"❌ {exc}", None)
+        return (oracle.format_sealed_text(pred, now=self._clock()), oracle.build_unseal_markup(pred.id))
+
+    def unseal_oraculo(self, pred_id: int) -> oracle.UnsealResult | None:
+        store = oracle.OracleStore(self._state_dir() / "oracle.db", clock=self._clock)
+        try:
+            return store.unseal_prediction(pred_id)
+        except (ValueError, LookupError):
+            return None
+
+    def cmd_correio(self, arg: str = "") -> tuple[str, dict[str, Any] | None]:
+        cm = _load_city_mail_module()
+        if cm is None:
+            return ("⚠️ Módulo city_mail indisponível.", None)
+        clean = arg.strip()
+        with cm.CityMailStore(self._city_mail_db_path()) as store:
+            if not clean or clean.lower() in ("status", "fila", "pendentes"):
+                counts = store.pending_counts()
+                return (
+                    "✉️ Correio entre cidades\n"
+                    f"• surface: {counts.get('surface', 0)} pendente(s)\n"
+                    f"• thinkpad: {counts.get('thinkpad', 0)} pendente(s)\n\n"
+                    "Para enviar:\n"
+                    "• Texto: /correio surface <mensagem>\n"
+                    "• Áudio: envie um voice note com legenda /correio surface",
+                    None,
+                )
+            parts = clean.split(maxsplit=1)
+            if len(parts) < 2:
+                return ("Uso: /correio <surface|thinkpad> <mensagem>", None)
+            target, body = parts[0], parts[1].strip()
+            try:
+                msg = store.seal_text(target, body, sender_host="telegram")
+            except ValueError as exc:
+                return (f"❌ {exc}\nDestinos válidos: surface ou thinkpad.", None)
+            return (
+                f"✉️ Carta #{msg.id} selada para {msg.target}.\n"
+                "Será entregue automaticamente quando o notebook ficar online.",
+                None,
+            )
+
+    def seal_correio_voice(self, caption: str, file_id: str) -> tuple[str, dict[str, Any] | None]:
+        cm = _load_city_mail_module()
+        if cm is None:
+            return ("⚠️ Módulo city_mail indisponível.", None)
+        parts = caption.strip().split(maxsplit=2)
+        if len(parts) < 2:
+            return ("Uso na legenda do áudio: /correio <surface|thinkpad> [legenda]", None)
+        target = parts[1]
+        note = parts[2].strip() if len(parts) > 2 else ""
+        with cm.CityMailStore(self._city_mail_db_path()) as store:
+            try:
+                msg = store.seal_voice(target, file_id, caption=note, sender_host="telegram")
+            except ValueError as exc:
+                return (f"❌ {exc}\nDestinos válidos: surface ou thinkpad.", None)
+            return (
+                f"🎙️ Carta em áudio #{msg.id} selada para {msg.target}.\n"
+                "Será entregue automaticamente quando o notebook ficar online.",
+                None,
+            )

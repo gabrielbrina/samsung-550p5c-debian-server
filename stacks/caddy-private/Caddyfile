@@ -92,6 +92,12 @@ home.gabrielbrina.com.br, *.home.gabrielbrina.com.br {
 		file_server
 	}
 
+	@cook host cook.home.gabrielbrina.com.br
+	handle @cook {
+		root * /srv/local/maestro
+		file_server
+	}
+
 	handle {
 		respond 404
 	}
