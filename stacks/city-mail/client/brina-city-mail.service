@@ -1,0 +1,12 @@
+[Unit]
+Description=Correio de outra cidade via Tailscale
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/brina-city-mail.env
+ExecStart=%h/.local/bin/brina-city-mail-ping.sh
+TimeoutStartSec=20
+SuccessExitStatus=0
+
+[Install]
+WantedBy=default.target
