@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090c0f">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="description" content="Planeje o jantar de trás para frente e acompanhe cada preparo com alarmes locais.">
+  <title>🍳 Maestro — Tudo pronto ao mesmo tempo</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='14' fill='%2368efb5'/%3E%3Cpath stroke='%23090c0f' stroke-width='6' stroke-linecap='round' d='M26 22 38 10'/%3E%3Ccircle cx='20' cy='27' r='14' fill='%23090c0f'/%3E%3Ccircle cx='20' cy='27' r='10' fill='white'/%3E%3Ccircle cx='19' cy='26' r='5' fill='%23ffac24'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <svg class="defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="pan" viewBox="0 0 48 48">
+      <rect width="48" height="48" rx="14" fill="#68efb5"/>
+      <path stroke="#090c0f" stroke-width="6" stroke-linecap="round" d="M26 22 38 10"/>
+      <circle cx="20" cy="27" r="14" fill="#090c0f"/>
+      <path fill="white" d="M11 27q-1-9 8-10c6-1 6 4 9 6 6 5-1 15-8 14-4-1-3-3-6-4q-4-1-3-6"/>
+      <circle cx="19" cy="26" r="5" fill="#ffb525"/>
+    </symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="volume" viewBox="0 0 24 24"><path d="M11 4 5 9H2v6h3l6 5zM15 8q4 4 0 8m3-11q7 7 0 14"/></symbol>
+    <symbol id="mute" viewBox="0 0 24 24"><path d="M11 4 5 9H2v6h3l6 5zM16 9l6 6m0-6-6 6"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+    <symbol id="dots" viewBox="0 0 24 24"><path stroke-width="3.6" d="M5 12h.01M12 12h.01M19 12h.01"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+    <symbol id="dish" viewBox="0 0 24 24"><path d="M2 18h20M3 15a9 9 0 0 1 18 0zM12 6V3m-1 0h2"/></symbol>
+    <symbol id="pencil" viewBox="0 0 24 24"><path d="m15 5 4 4m-16 12 1-5L17 3q1-1 2 0l2 2q1 1 0 2L8 20z"/></symbol>
+    <symbol id="flag" viewBox="0 0 24 24"><path d="M5 21V4c5-4 9 4 15 0v10c-6 4-10-4-15 0"/></symbol>
+    <symbol id="timer" viewBox="0 0 24 24"><circle cx="12" cy="14" r="8"/><path d="M10 2h4m-2 4V2m6 6 2-2m-8 4v4"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" d="M6 4q0-1 1-.5l13 8q1 .5 0 1l-13 8q-1 .5-1-.5z"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="5" d="M7 5v14M17 5v14"/></symbol>
+    <symbol id="reset" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 4v7h7"/></symbol>
+    <symbol id="chart" viewBox="0 0 24 24"><path d="M3 3v18h18M7 6h6m-3 5h10m-6 5h4" stroke-width="2.3"/></symbol>
+    <symbol id="list" viewBox="0 0 24 24"><path d="m2 6 2 2 4-4m-6 9 2 2 4-4m3-5h10m-10 7h10M4 20h.1M11 20h10"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11" stroke-width="3"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V3H3v13h2"/></symbol>
+    <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></symbol>
+    <symbol id="book" viewBox="0 0 24 24"><path d="M12 6C9 4 6 4 2 5v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1v14"/></symbol>
+
+    <!-- Miniaturas dos preparos -->
+    <radialGradient id="plate"><stop stop-color="#434956"/><stop offset=".77" stop-color="#252832"/><stop offset=".8" stop-color="#68707a"/><stop offset="1" stop-color="#30353f"/></radialGradient>
+    <linearGradient id="roast" x2=".3" y2="1"><stop stop-color="#ffe19b"/><stop offset=".35" stop-color="#ed903b"/><stop offset=".85" stop-color="#ad4116"/><stop offset="1" stop-color="#74351e"/></linearGradient>
+    <symbol id="oven" viewBox="0 0 64 64">
+      <rect x="9" y="7" width="46" height="50" rx="6" fill="#86919e"/>
+      <rect x="10" y="7" width="44" height="13" rx="4" fill="#ced4d7"/>
+      <path stroke="#37404a" stroke-width="6" stroke-linecap="round" d="M17 14h.1m29 0h.1"/>
+      <rect x="25" y="11" width="14" height="6" rx="1" fill="#253039"/>
+      <rect x="13" y="23" width="38" height="30" rx="3" fill="#20232c"/>
+      <rect x="17" y="31" width="30" height="17" rx="2" fill="#863b25"/>
+      <path stroke="#ffad52" stroke-width="2" d="M18 34h28m-28 11h28"/>
+      <path stroke="#e7eff5" stroke-width="3" stroke-linecap="round" d="M19 26h26"/>
+      <path fill="#ffe1a3" opacity=".35" d="M17 31h15L17 44z"/>
+    </symbol>
+    <symbol id="chicken" viewBox="0 0 64 64">
+      <ellipse cx="32" cy="40" rx="31" ry="18" fill="url(#plate)"/>
+      <path fill="#7bb848" d="M8 37Q1 20 17 32L14 20l12 18 19-3 5-11 1 9 9-2-10 17-34-2-12-4z"/>
+      <path fill="url(#roast)" d="M11 34C13 9 36 7 46 21c6 9-1 21-12 24-9 2-25 1-23-11"/>
+      <path stroke="#ffcc75" stroke-width="3" stroke-linecap="round" fill="none" d="M17 27q3-8 11-9"/>
+      <path fill="#fbe0ad" d="m42 32 10-14q1-8 6-4 7 1 2 7l-4 1-10 14z"/>
+      <path fill="url(#roast)" d="M46 26q-22-7-22 11c0 14 20 13 24 1l4-10-4-4z"/>
+      <path fill="#f9b05e" d="M27 34q2-8 14-5z"/>
+      <circle cx="16" cy="46" r="5" fill="#e54d33"/><circle cx="52" cy="41" r="4" fill="#ff6743"/>
+    </symbol>
+    <symbol id="potato" viewBox="0 0 64 64">
+      <ellipse cx="32" cy="36" rx="30" ry="21" fill="url(#plate)"/>
+      <g fill="#ffbc45" stroke="#bc641e" stroke-width="2.5" stroke-linejoin="round">
+        <path d="M6 35q6-23 28-20L12 39zM20 33l28-16q6 16-22 21zM14 43l20-25q6 22-20 25zM32 50l20-24q9 21-20 24zM9 43l33-8q-9 20-33 8z"/>
+      </g>
+      <path stroke="#ffe892" stroke-width="3" d="m12 31 13-11m-2 14 9-10m7 20 10-11m-32 10 17-4"/>
+      <path stroke="#61963b" stroke-width="2.4" d="m22 26 10 6m-6-8 2 6 8-1m-6 17 10-8m-5 4v-5m0 5h6"/>
+    </symbol>
+    <symbol id="bowl" viewBox="0 0 64 64">
+      <path fill="#869bb0" d="M4 30h56q-3 25-23 26H27Q6 54 4 30"/>
+      <path fill="#d6e3eb" d="M4 30h52Q46 62 17 49 6 43 4 30"/>
+      <ellipse cx="32" cy="29" rx="28" ry="9" fill="#f0f6ff"/>
+    </symbol>
+    <symbol id="rice" viewBox="0 0 64 64">
+      <use href="#bowl"/>
+      <path fill="#fff9e5" d="M6 30q2-9 9-10 3-8 10-7 5-6 11-1 7-3 12 7 8 2 10 11-20 12-52 0"/>
+      <path stroke="#d9cdb2" stroke-linecap="round" stroke-width="3" d="m15 26 3-2m5-5 3 1m4 12 3-2m4-13 3 2m4 7 4 2m-26 1-2 1"/>
+      <path fill="#78ae50" d="M32 21Q18 18 23 10q8 1 9 11m0 0q0-12 12-10-3 8-12 10"/>
+    </symbol>
+    <symbol id="farofa" viewBox="0 0 64 64">
+      <path stroke="#ba7944" stroke-width="6" stroke-linecap="round" d="m40 30 19-17"/>
+      <path fill="#565964" d="M3 32h50v6q0 16-26 15T3 32"/>
+      <ellipse cx="28" cy="32" rx="26" ry="16" fill="url(#plate)"/>
+      <ellipse cx="28" cy="31" rx="22" ry="12" fill="#cb7c23"/>
+      <path stroke="#faca64" stroke-width="5" stroke-linecap="round" stroke-dasharray="1 5" d="M11 27l31-1M9 33l37-2M14 38l26-2M19 22h18"/>
+      <path stroke="#8c3726" stroke-width="5" d="m13 29 4 2m13 6 5-2m-3-10 4-1"/>
+      <path stroke="#63953c" stroke-width="3" d="m23 22 2 5m-5 9 3-1m16-3 4-4"/>
+    </symbol>
+    <symbol id="salad" viewBox="0 0 64 64">
+      <use href="#bowl"/>
+      <path fill="#54a54b" d="M8 32Q0 15 16 19 9 3 27 15 38-1 42 16q22-7 10 9 13 2 0 9-20 5-44-2"/>
+      <path fill="#a3d85f" d="M15 33Q2 12 23 25q-2-24 12-4 21-15 7 6 26-6 5 7z"/>
+      <path fill="#328344" d="m30 36-6-13 8 6 11-12-7 19"/>
+      <g fill="#f3553c"><circle cx="18" cy="26" r="6"/><circle cx="43" cy="31" r="5"/><circle cx="35" cy="15" r="5"/></g>
+      <path stroke="#ffd59a" stroke-width="2" d="m15 25 3-2m15-9 3-1m5 17 2-1"/>
+    </symbol>
+    <symbol id="pot" viewBox="0 0 64 64">
+      <path stroke="#98a9bb" stroke-width="5" stroke-linecap="round" d="M4 30h56M28 12h8"/>
+      <path fill="#cf6743" d="M9 25h46v18q0 10-10 10H19Q9 53 9 43zM8 22q24-18 48 0z"/>
+      <path fill="#ff9a60" d="M12 26h33v18q0 6-12 6H20q-8 0-8-8z"/>
+      <path stroke="#ffdeae" stroke-width="3" d="M17 31v13"/>
+    </symbol>
+  </svg>
+
+  <header class="topbar">
+    <div class="wrap">
+      <div class="brand">
+        <svg aria-hidden="true"><use href="#pan"/></svg>
+        <div><h1>Maestro</h1><p>Tudo pronto ao mesmo tempo</p></div>
+      </div>
+      <div class="now"><svg class="icon" aria-hidden="true"><use href="#clock"/></svg><time id="now">--:--:--</time></div>
+      <div class="tools">
+        <button id="sound" class="icon-btn" aria-label="Som dos alertas" title="Som dos alertas" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#volume"/></svg></button>
+        <button id="wake" class="icon-btn" aria-label="Manter tela acesa" title="Manter tela acesa" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#sun"/></svg></button>
+        <button id="settings" class="icon-btn" aria-label="Opções e backup" title="Opções e backup"><svg class="icon" aria-hidden="true"><use href="#dots"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap" inert>
+    <div class="toolbar">
+      <h2><button id="plans" aria-haspopup="dialog" title="Renomear ou escolher modelo"><span id="plan-name"></span><svg class="icon" aria-hidden="true"><use href="#down"/></svg></button></h2>
+      <button id="add" class="btn soft"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg>Nova etapa</button>
+    </div>
+    <section class="summary panel" aria-label="Horários e sessão">
+      <div class="metrics">
+        <button id="serve" aria-haspopup="dialog">
+          <span class="label"><svg class="icon" aria-hidden="true"><use href="#dish"/></svg>Servir às</span>
+          <strong><span id="target"></span><svg class="icon" aria-hidden="true"><use href="#pencil"/></svg></strong>
+          <small id="target-day"></small>
+        </button>
+        <div>
+          <span class="label"><svg class="icon" aria-hidden="true"><use href="#flag"/></svg>Início</span>
+          <strong id="first"></strong><small id="first-day"></small>
+        </div>
+        <div>
+          <span class="label"><svg class="icon" aria-hidden="true"><use href="#timer"/></svg>Duração</span>
+          <strong id="span"></strong>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="delay" class="btn secondary">+5 min atraso</button>
+        <button id="run" class="btn primary"><svg class="icon" aria-hidden="true"><use href="#play"/></svg><span>Iniciar</span></button>
+        <button id="reset-session" class="btn secondary icon-btn" title="Reiniciar sessão" aria-label="Reiniciar sessão"><svg class="icon" aria-hidden="true"><use href="#reset"/></svg></button>
+      </div>
+      <div id="countdown" hidden><span></span><strong role="timer"></strong></div>
+    </section>
+    <div id="warning" class="banner" role="status" hidden></div>
+    <div id="storage-warning" class="banner" role="status" hidden></div>
+    <div class="workspace">
+      <section class="panel timeline" aria-labelledby="timeline-title">
+        <div class="panel-heading">
+          <h3 id="timeline-title"><svg class="icon" aria-hidden="true"><use href="#chart"/></svg>Cronograma</h3>
+          <span class="legend"><i class="diamond"></i>Caminho crítico</span>
+        </div>
+        <div id="gantt"></div>
+      </section>
+      <section class="panel checklist" aria-labelledby="check-title">
+        <div class="panel-heading">
+          <h3 id="check-title"><svg class="icon" aria-hidden="true"><use href="#list"/></svg>Etapas</h3>
+          <span id="count"></span>
+        </div>
+        <progress id="progress" max="1" value="0" aria-label="Etapas concluídas"></progress>
+        <div id="groups"></div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="time-modal" aria-labelledby="time-title">
+    <form id="time-form">
+      <div class="dialog-heading"><h2 id="time-title">Hora de servir</h2></div>
+      <div class="pair">
+        <label>Dia<input type="date" id="day" min="1000-01-01" max="9999-12-31" required></label>
+        <label>Horário<input type="time" id="hour" step="60" required></label>
+      </div>
+      <button class="btn primary">Aplicar horário</button>
+    </form>
+  </dialog>
+  <dialog id="plans-modal" aria-labelledby="plans-title">
+    <div class="dialog-heading"><h2 id="plans-title">Plano do jantar</h2></div>
+    <form id="name-form">
+      <label>Nome do plano<input id="name" maxlength="80" required></label>
+      <button class="btn secondary">Renomear</button>
+    </form>
+    <h3><svg class="icon" aria-hidden="true"><use href="#book"/></svg>Modelos de jantar</h3>
+    <div id="templates"></div>
+    <button class="btn secondary" id="clear">Criar plano vazio</button>
+  </dialog>
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form id="edit-form">
+      <div class="dialog-heading"><h2 id="editor-title">Nova etapa</h2></div>
+      <label>Nome da etapa<input id="step-name" required maxlength="80" placeholder="Ex.: Assar o frango" autocomplete="off"></label>
+      <div class="pair">
+        <label>Categoria<select id="category"></select></label>
+        <label>Duração (min)<input id="minutes" type="number" required min="1" max="1440" step="1" inputmode="numeric"></label>
+      </div>
+      <label>Nota (opcional)<textarea id="note" rows="2" maxlength="500" placeholder="Temperatura, ponto ou lembrete…"></textarea></label>
+      <label>Posição no cronograma<select id="position"></select></label>
+      <fieldset id="dependencies">
+        <legend>Começar depois de</legend>
+        <p>Escolha as etapas que precisam terminar antes desta.</p>
+        <div id="choices"></div>
+      </fieldset>
+      <div id="editor-error" role="alert"></div>
+      <div class="row">
+        <button type="button" class="btn danger icon-btn" id="delete" aria-label="Excluir etapa" title="Excluir etapa"><svg class="icon" aria-hidden="true"><use href="#trash"/></svg></button>
+        <button type="button" class="btn secondary" id="duplicate"><svg class="icon" aria-hidden="true"><use href="#copy"/></svg>Duplicar</button>
+        <button class="btn primary">Salvar</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="options" aria-labelledby="options-title">
+    <div class="dialog-heading"><h2 id="options-title">Opções e backup</h2></div>
+    <h3>Alertas de som</h3>
+    <p id="audio-info">Ao iniciar, quando faltar 1 minuto e ao terminar cada etapa.</p>
+    <button class="btn secondary" id="test">Testar som</button>
+    <h3>Plano em JSON</h3>
+    <button class="btn secondary" id="export">Exportar plano</button>
+    <label>Ao importar<select id="mode">
+      <option value="merge">Mesclar como novas etapas</option>
+      <option value="replace">Substituir plano atual</option>
+    </select></label>
+    <button class="btn secondary" id="import">Importar plano</button>
+    <input type="file" id="file" accept=".json,application/json" hidden>
+    <div id="backup-error" role="alert"></div>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="question">
+    <h2 id="question"></h2>
+    <p id="detail"></p>
+    <form method="dialog" class="row">
+      <button class="btn secondary" value="cancel" autofocus>Cancelar</button>
+      <button class="btn primary" value="ok" id="accept"></button>
+    </form>
+  </dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <div id="alerts" role="alert" aria-atomic="true"></div>
+</body>
+</html>

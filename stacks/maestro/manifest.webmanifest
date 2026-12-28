@@ -1,0 +1,20 @@
+{
+  "name": "🍳 Maestro — Tudo pronto ao mesmo tempo",
+  "short_name": "Maestro",
+  "description": "Cronograma de cozinha com contagens regressivas e alertas para servir tudo junto.",
+  "lang": "pt-BR",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#090c0f",
+  "theme_color": "#090c0f",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='12' fill='%2368efb5'/%3E%3Cpath stroke='%23090c0f' stroke-width='5' stroke-linecap='round' d='M26 22 36 12'/%3E%3Ccircle cx='21' cy='26' r='13' fill='%23090c0f'/%3E%3Cpath fill='white' d='M12 26q-1-9 8-10c6-1 6 4 9 6 6 5-1 15-8 14-4-1-3-3-6-4q-4-1-3-6'/%3E%3Ccircle cx='20' cy='25' r='5' fill='%23ffb525'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
