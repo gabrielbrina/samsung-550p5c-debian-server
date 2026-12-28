@@ -1,0 +1,25 @@
+// Tailscale ACL/Grants snippet — privilégio mínimo para o Fire TV Stick 4K (BRINAFLIX)
+// Aplicar na Tailscale Admin Console -> Access Controls (depois de autenticar o Fire Stick).
+//
+// Passos no Tailscale Admin:
+// 1. Renomear a máquina para: firestick-sala
+// 2. Aplicar tag: tag:tv
+// 3. Desabilitar Key Expiry (Disable key expiry) para a TV não desconectar sozinha
+// 4. Garantir Split DNS: home.gabrielbrina.com.br -> 1.1.1.1
+//
+// ATENÇÃO (Caddyfile):
+// A porta 443 em 100.90.66.39 serve vários hosts privados (torrents., health., etc.).
+// Após a TV entrar na tailnet, adicione uma restrição no Caddyfile pelo IP Tailscale
+// do firestick-sala permitindo apenas flix.home.gabrielbrina.com.br.
+{
+  "tagOwners": {
+    "tag:tv": ["autogroup:admin"]
+  },
+  "grants": [
+    {
+      "src": ["tag:tv"],
+      "dst": ["100.90.66.39"],
+      "ip": ["tcp:443"]
+    }
+  ]
+}
