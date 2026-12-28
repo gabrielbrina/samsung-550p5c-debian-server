@@ -2411,6 +2411,57 @@ class DownloadInbox:
     def cancel_markup(job_id: int) -> dict:
         return {"inline_keyboard": [[{"text": f"❌ Cancelar #{job_id}", "callback_data": f"dl:cancel:{job_id}"}]]}
 
+    @staticmethod
+    def retry_markup(job_id: int) -> dict:
+        return {"inline_keyboard": [[{"text": f"🔁 Repetir #{job_id}", "callback_data": f"retry:{job_id}"}]]}
+
+    def retry_job(self, job_id: int, chat_id: int | None = None) -> tuple[str, dict | None]:
+        """Re-enqueue a failed or cancelled job with the same (kind, url, dest)."""
+        del chat_id
+        if self._state is None:
+            return ("⚠️ Fila de downloads não inicializada.", None)
+        job = self._state.get_download_job(job_id)
+        if job is None:
+            return (f"⚠️ Job #{job_id} não encontrado.", None)
+        status = str(job.get("status", ""))
+        if status in ("queued", "running"):
+            return (f"⏳ Job #{job_id} ainda está ativo ({status}).", self.cancel_markup(job_id))
+        if status == "done":
+            return (f"✅ Job #{job_id} já foi concluído.", None)
+        if status not in ("failed", "cancelled"):
+            return (f"⚠️ Job #{job_id} não pode ser repetido (status: {status}).", None)
+
+        if not self._ismount(str(self._data_mount)):
+            return (f"🔴 {self._data_mount} não está montado! Download não iniciado.", None)
+
+        kind = str(job["kind"])
+        if kind in ("telegram", "telegram_topic", "tdl_upload"):
+            cooldown = int(self._state.mtproto_cooldown_remaining())
+            if cooldown > 0:
+                return (
+                    f"⏳ Cooldown MTProto (FloodWait) ativo por mais {cooldown}s. "
+                    f"Tente repetir #{job_id} depois.",
+                    self.retry_markup(job_id),
+                )
+
+        new_id = self._state.enqueue_download_job(
+            kind,
+            str(job["url"]),
+            str(job["dest"]),
+            max_queued=self._max_queued,
+        )
+        if new_id is None:
+            return (
+                f"⚠️ Fila cheia (máximo {self._max_queued} tarefas). Use /fila para gerenciar.",
+                self.retry_markup(job_id),
+            )
+        self._wakeup.set()
+        return (
+            f"🔁 Job #{job_id} ({kind}) reenfileirado como #{new_id} → {job['dest']}\n"
+            "Use /fila para acompanhar.",
+            self.cancel_markup(new_id),
+        )
+
     def enqueue_from_text(
         self,
         text: str,
@@ -3044,20 +3095,36 @@ class DownloadInbox:
         except FloodWaitError as exc:
             logging.warning("Download #%s (%s) paused by FloodWait (%ss)", job_id, kind, exc.wait_seconds)
             self._state.update_download_job(job_id, status="failed", result=f"FloodWait {exc.wait_seconds}s")
-            _report(f"⏳ #{job_id} ({kind}) pausado:\n{exc}", active=False)
+            _report(
+                f"⏳ #{job_id} ({kind}) pausado:\n{exc}",
+                active=False,
+                reply_markup=self.retry_markup(job_id),
+            )
         except DownloadError as exc:
             if cancel_event.is_set() or "cancelado" in str(exc).lower():
                 self._state.update_download_job(job_id, status="cancelled", result="cancelado pelo usuário")
-                _report(f"🛑 #{job_id} ({kind}) cancelado.", active=False)
+                _report(
+                    f"🛑 #{job_id} ({kind}) cancelado.",
+                    active=False,
+                    reply_markup=self.retry_markup(job_id),
+                )
             else:
                 logging.warning("Download #%s (%s) failed: %s", job_id, kind, exc)
                 self._state.update_download_job(job_id, status="failed", result=str(exc)[:300])
                 extra = " (verifique se está como 'Qualquer pessoa com o link')" if kind == "gdrive" else ""
-                _report(f"❌ #{job_id} Falha no {kind}{extra}:\n{str(exc)[:900]}", active=False)
+                _report(
+                    f"❌ #{job_id} Falha no {kind}{extra}:\n{str(exc)[:900]}",
+                    active=False,
+                    reply_markup=self.retry_markup(job_id),
+                )
         except Exception as exc:
             logging.error("Unexpected download #%s (%s) error: %s", job_id, kind, type(exc).__name__)
             self._state.update_download_job(job_id, status="failed", result=type(exc).__name__)
-            _report(f"❌ #{job_id} Erro interno no download ({kind}).", active=False)
+            _report(
+                f"❌ #{job_id} Erro interno no download ({kind}).",
+                active=False,
+                reply_markup=self.retry_markup(job_id),
+            )
         finally:
             with self._lock:
                 self._active_job_id = None

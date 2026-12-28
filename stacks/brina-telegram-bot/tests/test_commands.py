@@ -465,6 +465,7 @@ class TestCommands(unittest.TestCase):
             "disco",
             "backup",
             "fila",
+            "repetir",
             "curso",
             "deszipar",
             "catalogo",
@@ -992,6 +993,104 @@ class TestCommands(unittest.TestCase):
             self.assertEqual(len(edited), 1)
             self.assertIn("Severance — S01E02 Half Loop", edited[0][2])
             self.assertEqual(edited[0][3]["inline_keyboard"][0][0]["callback_data"], "sussurro:refresh")
+
+    def test_repetir_command_fila_button_and_callback(self) -> None:
+        from bot import _handle_callback, _handle_repetir_command
+        from downloads import DownloadInbox
+
+        # Registered in BOT_COMMANDS and HELP_TEXT
+        cmd_names = [c["command"] for c in BOT_COMMANDS]
+        self.assertIn("repetir", cmd_names)
+        self.assertIn("/repetir <id>", HELP_TEXT)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            inbox = DownloadInbox(state=store, data_mount=root, ismount=lambda _p: True)
+            handler = CommandHandler(
+                _make_config(FIXTURES / "watchdog-ok.json"),
+                state=store,
+                clock=lambda: NOW_TS,
+            )
+
+            # CommandHandler without inbox validates syntax
+            bad_txt, bad_kb = handler.handle_with_markup("/repetir")
+            self.assertIn("Uso: /repetir <id>", bad_txt)
+            self.assertIsNone(bad_kb)
+
+            # Create a failed job and a done job
+            fid = store.enqueue_download_job("gofile", "https://gofile.io/d/Fail14", str(root / "filmes"))
+            assert fid is not None
+            store.update_download_job(fid, status="failed", result="HTTP 502")
+            did = store.enqueue_download_job("gofile", "https://gofile.io/d/Done15", str(root / "filmes"))
+            assert did is not None
+            store.update_download_job(did, status="done", result="ok")
+
+            # /fila shows retry button ONLY for failed job
+            fila_txt, fila_kb = handler.cmd_fila()
+            self.assertIn(f"#{fid}", fila_txt)
+            self.assertIsNotNone(fila_kb)
+            all_cbs = [btn["callback_data"] for row in fila_kb["inline_keyboard"] for btn in row]
+            self.assertIn(f"retry:{fid}", all_cbs)
+            self.assertNotIn(f"retry:{did}", all_cbs)
+
+            # /repetir #14 (with hash) and /retry alias
+            rep_txt, rep_kb = _handle_repetir_command(f"/repetir #{fid}", inbox, 123456789)
+            self.assertIn(f"#{fid}", rep_txt)
+            self.assertIsNotNone(rep_kb)
+            new_id = int(rep_kb["inline_keyboard"][0][0]["callback_data"].split(":")[-1])
+            self.assertEqual(store.get_download_job(new_id)["url"], "https://gofile.io/d/Fail14")
+
+            # /retry rejects done job
+            done_txt, done_kb = _handle_repetir_command(f"/retry {did}", inbox, 123456789)
+            self.assertIn("concluído", done_txt)
+            self.assertIsNone(done_kb)
+
+            # /repetir rejects invalid arg
+            inv_txt, inv_kb = _handle_repetir_command("/repetir abc", inbox, 123456789)
+            self.assertIn("Uso: /repetir <id>", inv_txt)
+            self.assertIsNone(inv_kb)
+
+            # Callback retry:<id>
+            answered: list[tuple[str, str]] = []
+            sent: list[tuple[int, str, dict | None]] = []
+
+            class FakeTelegram:
+                def answer_callback_query(self, cb_id: str, text: str = "") -> None:
+                    answered.append((cb_id, text))
+
+                def send_message(self, chat_id: int, text: str, reply_markup: dict | None = None) -> int:
+                    sent.append((chat_id, text, reply_markup))
+                    return 777
+
+            _handle_callback(
+                f"retry:{fid}",
+                123456789,
+                55,
+                "cb-retry-1",
+                handler=handler,
+                inbox=inbox,
+                telegram=FakeTelegram(),  # type: ignore[arg-type]
+                state=store,
+            )
+            self.assertEqual(len(answered), 1)
+            self.assertEqual(len(sent), 1)
+            self.assertIn("reenfileirado", sent[0][1])
+            cb_new_id = int(sent[0][2]["inline_keyboard"][0][0]["callback_data"].split(":")[-1])
+            self.assertEqual(store.get_download_job(cb_new_id)["message_id"], 777)
+
+            # Callback retry:bad
+            _handle_callback(
+                "retry:bad",
+                123456789,
+                55,
+                "cb-retry-2",
+                handler=handler,
+                inbox=inbox,
+                telegram=FakeTelegram(),  # type: ignore[arg-type]
+                state=store,
+            )
+            self.assertEqual(answered[-1][1], "ID inválido.")
 
 
 if __name__ == "__main__":

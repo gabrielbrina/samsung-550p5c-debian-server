@@ -104,6 +104,7 @@ HELP_TEXT = (
     "/painel — painel interativo com botões\n"
     "/hoje — resumo diário, garantias Homebox e Sunday Edition (.done)\n"
     "/fila — downloads ativos e recentes\n"
+    "/repetir <id> — reinicia um job que falhou ou foi cancelado (alias /retry)\n"
     "/cinema [max_min] — roleta BRINAFLIX (3 filmes, ex: /cinema 95)\n"
     "/sussurro — últimas 4 falas do filme/série em reprodução no Jellyfin\n"
     "/rota — diagnóstico Tailscale (Direct vs DERP relay)\n"
@@ -140,6 +141,7 @@ BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "disco", "description": "SSD, HDD (/srv/dados) e espaço livre"},
     {"command": "backup", "description": "Status do backup pCloud e BrinaBooks"},
     {"command": "fila", "description": "Downloads ativos e recentes"},
+    {"command": "repetir", "description": "Repetir download que falhou ou foi cancelado"},
     {"command": "curso", "description": "Baixar links t.me/c/... em pasta de curso"},
     {"command": "deszipar", "description": "Extrair arquivos .zip/.7z/.rar de um curso"},
     {"command": "catalogo", "description": "Atualizar catálogo local de tópicos (tdl)"},
@@ -1333,6 +1335,11 @@ class CommandHandler:
             return ("🧹 Teclado antigo removido. Use /painel ou /help.", {"remove_keyboard": True})
         if raw_cmd == "/deszipar":
             return ("Uso: /deszipar <NomeDoCurso>", None)
+        if raw_cmd in ("/repetir", "/retry"):
+            clean_id = arg.lstrip("#")
+            if not clean_id or not clean_id.isascii() or not clean_id.isdigit():
+                return ("Uso: /repetir <id> (ex: /repetir 14)", None)
+            return ("⚠️ Fila de downloads indisponível.", None)
         if raw_cmd == "/catalogo":
             return (self.cmd_catalogo(arg), None)
         if raw_cmd == "/buscar":
@@ -1451,6 +1458,8 @@ class CommandHandler:
             lines.append(f"{icon} #{jid} [{kind}] {status}{suffix}")
             if status in ("queued", "running"):
                 buttons.append([{"text": f"❌ Cancelar #{jid}", "callback_data": f"dl:cancel:{jid}"}])
+            elif status == "failed":
+                buttons.append([{"text": f"🔁 Repetir #{jid}", "callback_data": f"retry:{jid}"}])
         markup = {"inline_keyboard": buttons} if buttons else None
         return ("\n".join(lines), markup)
 

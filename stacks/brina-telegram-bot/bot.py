@@ -102,6 +102,18 @@ def _handle_deszipar_command(text: str, inbox: DownloadInbox) -> tuple[str, dict
     return inbox.enqueue_unzip(arg)
 
 
+def _handle_repetir_command(
+    text: str,
+    inbox: DownloadInbox,
+    chat_id: int | None = None,
+) -> tuple[str, dict | None]:
+    parts = text.strip().split(maxsplit=1)
+    arg = parts[1].strip().lstrip("#") if len(parts) > 1 else ""
+    if not arg or not arg.isascii() or not arg.isdigit():
+        return ("Uso: /repetir <id> (ex: /repetir 14)", None)
+    return inbox.retry_job(int(arg), chat_id)
+
+
 def _handle_callback(
     cb_data: str,
     chat_id: int,
@@ -133,6 +145,34 @@ def _handle_callback(
             telegram.answer_callback_query(callback_query_id, "ID inválido.")
         text, markup = handler.cmd_fila()
         telegram.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+        return
+
+    if cb_data.startswith("retry:"):
+        raw_id = cb_data.split(":", 1)[1].strip()
+        if raw_id.isascii() and raw_id.isdigit():
+            reply, markup = inbox.retry_job(int(raw_id), chat_id)
+            first_line = reply.splitlines()[0][:180] if reply else "Processado."
+            telegram.answer_callback_query(callback_query_id, first_line)
+            sent_id = telegram.send_message(chat_id, reply, reply_markup=markup)
+            if sent_id is not None and markup is not None and state is not None:
+                rows = markup.get("inline_keyboard") if isinstance(markup, dict) else None
+                bound = False
+                if rows and rows[0] and isinstance(rows[0][0], dict):
+                    new_cb = str(rows[0][0].get("callback_data", ""))
+                    if new_cb.startswith("dl:cancel:"):
+                        new_raw = new_cb.split(":", 2)[2]
+                        if new_raw.isascii() and new_raw.isdigit():
+                            state.set_download_job_message_id(int(new_raw), sent_id)
+                            bound = True
+                if not bound:
+                    active = [
+                        j for j in state.list_download_jobs(limit=1)
+                        if j.get("message_id") is None and j.get("status") in ("queued", "running")
+                    ]
+                    if len(active) == 1:
+                        state.set_download_job_message_id(int(active[0]["id"]), sent_id)
+        else:
+            telegram.answer_callback_query(callback_query_id, "ID inválido.")
         return
 
     if cb_data.startswith("cinema:roll:"):
@@ -374,12 +414,13 @@ def run_bot(config: Config) -> int:
                 try:
                     if msg.text.startswith("/"):
                         first_tok = msg.text.strip().split(maxsplit=1)[0].split("@", 1)[0].lower()
-                        if first_tok in ("/curso", "/deszipar"):
-                            reply, markup = (
-                                _handle_curso_command(msg.text, inbox, state=state)
-                                if first_tok == "/curso"
-                                else _handle_deszipar_command(msg.text, inbox)
-                            )
+                        if first_tok in ("/curso", "/deszipar", "/repetir", "/retry"):
+                            if first_tok == "/curso":
+                                reply, markup = _handle_curso_command(msg.text, inbox, state=state)
+                            elif first_tok == "/deszipar":
+                                reply, markup = _handle_deszipar_command(msg.text, inbox)
+                            else:
+                                reply, markup = _handle_repetir_command(msg.text, inbox, msg.chat_id)
                             sent_id = telegram.send_message(msg.chat_id, reply, reply_markup=markup)
                             if sent_id is not None and markup is not None:
                                 active = [

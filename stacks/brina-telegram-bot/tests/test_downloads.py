@@ -1336,6 +1336,127 @@ class TestDownloads(unittest.TestCase):
             self.assertEqual(decode_topic_job_target(encoded), ("https://t.me/c/1/2", "videos_zips", 15))
             self.assertEqual(decode_topic_job_target("https://t.me/c/1/2"), ("https://t.me/c/1/2", "all", None))
 
+    def test_retry_job_lifecycle_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now_box = [1000.0]
+            store = StateStore(root / "state.db", clock=lambda: now_box[0])
+            inbox = DownloadInbox(
+                state=store,
+                data_mount=root,
+                ismount=lambda _p: True,
+                max_queued=2,
+            )
+
+            # Missing job
+            msg_missing, kb_missing = inbox.retry_job(999, 123456789)
+            self.assertIn("não encontrado", msg_missing)
+            self.assertIsNone(kb_missing)
+
+            # Queued job rejected
+            qid = store.enqueue_download_job("gofile", "https://gofile.io/d/AbC123", str(root / "filmes"))
+            assert qid is not None
+            msg_q, kb_q = inbox.retry_job(qid, 123456789)
+            self.assertIn("ativo", msg_q)
+            self.assertEqual(kb_q["inline_keyboard"][0][0]["callback_data"], f"dl:cancel:{qid}")
+
+            # Running job rejected
+            claimed = store.claim_next_download_job()
+            assert claimed is not None
+            msg_r, _kb_r = inbox.retry_job(qid, 123456789)
+            self.assertIn("ativo", msg_r)
+
+            # Done job rejected
+            store.update_download_job(qid, status="done", result="ok")
+            msg_d, kb_d = inbox.retry_job(qid, 123456789)
+            self.assertIn("concluído", msg_d)
+            self.assertIsNone(kb_d)
+
+            # Failed job retried with exact same (kind, url, dest)
+            fid = store.enqueue_download_job("gdrive", "https://drive.google.com/file/d/abc/view", str(root / "series"))
+            assert fid is not None
+            store.update_download_job(fid, status="failed", result="boom")
+            msg_f, kb_f = inbox.retry_job(fid, 123456789)
+            self.assertIn(f"#{fid}", msg_f)
+            self.assertIsNotNone(kb_f)
+            cb = kb_f["inline_keyboard"][0][0]["callback_data"]
+            self.assertTrue(cb.startswith("dl:cancel:"))
+            new_id = int(cb.split(":")[-1])
+            self.assertNotEqual(new_id, fid)
+            self.assertIn(f"#{new_id}", msg_f)
+            new_job = store.get_download_job(new_id)
+            assert new_job is not None
+            self.assertEqual(new_job["kind"], "gdrive")
+            self.assertEqual(new_job["url"], "https://drive.google.com/file/d/abc/view")
+            self.assertEqual(new_job["dest"], str(root / "series"))
+            self.assertEqual(new_job["status"], "queued")
+
+            # Cancelled job can also be retried
+            cid = store.enqueue_download_job("x", "https://x.com/user/status/1", str(root / "x"))
+            assert cid is not None
+            store.update_download_job(cid, status="cancelled", result="cancelado")
+            msg_c, kb_c = inbox.retry_job(cid, 123456789)
+            self.assertIsNotNone(kb_c)
+            new_cid = int(kb_c["inline_keyboard"][0][0]["callback_data"].split(":")[-1])
+            self.assertIn(f"#{new_cid}", msg_c)
+            self.assertEqual(store.get_download_job(new_cid)["status"], "queued")
+
+            # max_queued respected (2 queued jobs already: new_id and new_cid)
+            fid2 = store.enqueue_download_job("gofile", "https://gofile.io/d/Full1", str(root / "filmes"), max_queued=10)
+            assert fid2 is not None
+            store.update_download_job(fid2, status="failed", result="timeout")
+            msg_full, kb_full = inbox.retry_job(fid2, 123456789)
+            self.assertIn("Fila cheia", msg_full)
+            self.assertEqual(kb_full["inline_keyboard"][0][0]["callback_data"], f"retry:{fid2}")
+
+            # FloodWait cooldown respected for MTProto kinds
+            store.update_download_job(new_id, status="done", result="ok")
+            store.update_download_job(new_cid, status="done", result="ok")
+            tg_id = store.enqueue_download_job("telegram", "https://t.me/c/123456/789", str(root / "cursos"))
+            assert tg_id is not None
+            store.update_download_job(tg_id, status="failed", result="FloodWait 300s")
+            store.set_mtproto_cooldown_until(now_box[0] + 300)
+            msg_fw, kb_fw = inbox.retry_job(tg_id, 123456789)
+            self.assertIn("FloodWait", msg_fw)
+            self.assertEqual(kb_fw["inline_keyboard"][0][0]["callback_data"], f"retry:{tg_id}")
+
+    def test_execute_job_attaches_retry_button_on_failure_and_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = StateStore(root / "state.db")
+            reports: list[tuple[str, dict | None]] = []
+            inbox = DownloadInbox(
+                state=store,
+                data_mount=root,
+                ismount=lambda _p: True,
+                notify=lambda text, markup: (reports.append((text, markup)) or 1),
+            )
+
+            # Failure via DownloadError
+            fid = store.enqueue_download_job("gofile", "https://gofile.io/d/Fail1", str(root / "filmes"))
+            assert fid is not None
+            job = store.claim_next_download_job()
+            assert job is not None
+            with mock.patch("downloads.download_gofile", side_effect=DownloadError("HTTP 500")):
+                inbox._execute_job(job)
+            self.assertEqual(store.get_download_job(fid)["status"], "failed")
+            self.assertTrue(reports)
+            fail_text, fail_kb = reports[-1]
+            self.assertIn("Falha", fail_text)
+            self.assertEqual(fail_kb, {"inline_keyboard": [[{"text": f"🔁 Repetir #{fid}", "callback_data": f"retry:{fid}"}]]})
+
+            # Cancellation via DownloadError("Download cancelado.")
+            cid = store.enqueue_download_job("gofile", "https://gofile.io/d/Canc1", str(root / "filmes"))
+            assert cid is not None
+            cjob = store.claim_next_download_job()
+            assert cjob is not None
+            with mock.patch("downloads.download_gofile", side_effect=DownloadError("Download cancelado.")):
+                inbox._execute_job(cjob)
+            self.assertEqual(store.get_download_job(cid)["status"], "cancelled")
+            canc_text, canc_kb = reports[-1]
+            self.assertIn("cancelado", canc_text)
+            self.assertEqual(canc_kb, {"inline_keyboard": [[{"text": f"🔁 Repetir #{cid}", "callback_data": f"retry:{cid}"}]]})
+
 
 if __name__ == "__main__":
     unittest.main()
